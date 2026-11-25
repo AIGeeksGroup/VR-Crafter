@@ -105,6 +105,80 @@ def _cut_frame_lines(xyz, tex, source_material, exterior, bounds, axes):
     return positions[keep], data[keep, :, 3:5], np.asarray(material_ids)[keep]
 
 
+def _offset_panel(mesh, inside, bounds, direction, uv):
+    """Move the cut surface by one cell, adding reveal faces to its original rim."""
+    import numpy as np
+
+    axis = abs(direction) - 1
+    sign = 1 if direction > 0 else -1
+    lateral = [a for a in range(3) if a != axis]
+    limit = bounds[axis] - 0.5 if sign > 0 else bounds[axis + 3] + 0.5
+    kink = limit + 1.25 * sign
+    center = (np.array(bounds[:3]) + bounds[3:]) / 2
+    center[lateral] += [0.03125, -0.046875]
+
+    def move(points):
+        result = points.copy()
+        room = (points[..., axis] - limit) * sign
+        result[..., axis] -= sign * np.clip(0.8 * room, 0, 1)
+        # Narrow reveal even where a vertical edge is parallel to the requested
+        # translation. This contraction stays within the original selection.
+        result[..., lateral] = center[lateral] + 0.996 * (points[..., lateral] - center[lateral])
+        return result
+
+    inner = mesh.indices[inside]
+    _, weld = np.unique(mesh.position, axis=0, return_inverse=True)
+    weld = weld.ravel()
+    outer = weld[mesh.indices[~inside]]
+    near = outer[np.isin(outer, weld[inner]).sum(1) >= 2]
+    ext_edges = {tuple(sorted((a, b))) for face in near for a, b in zip(face, np.roll(face, -1))}
+    stitched = set()
+    points, coords, mats = [], [], []
+
+    def append(poly, material):
+        for j in range(1, len(poly) - 1):
+            tri = np.array([poly[0], poly[j], poly[j + 1]])
+            points.append(tri[:, :3])
+            coords.append(tri[:, 3:])
+            mats.append(material)
+
+    for face, material in zip(inner, mesh.material_ids[inside]):
+        source = np.column_stack((mesh.grid[face], uv[face]))
+        left, right = [], []
+        for i, a in enumerate(source):
+            j = (i + 1) % 3
+            b = source[j]
+            da, db = a[axis] - kink, b[axis] - kink
+            if da <= 0:
+                left.append(a)
+            if da >= 0:
+                right.append(a)
+            cross = None
+            if da * db < 0:
+                cross = (db * a - da * b) / (db - da)
+                cross[axis] = kink
+                left.append(cross)
+                right.append(cross)
+            edge = tuple(sorted((weld[face[i]], weld[face[j]])))
+            if edge in ext_edges and edge not in stitched:
+                stitched.add(edge)
+                lower = np.array([b, cross, a] if cross is not None else [b, a])
+                lower[:, :3] = move(lower[:, :3])
+                append([a, b, *lower], material)
+        # The depth constraint is affine on either side of this plane. Splitting
+        # here guarantees that the displacement cannot reverse a surface facet.
+        polys = (
+            [source]
+            if source[:, axis].min() >= kink or source[:, axis].max() <= kink
+            else [left, right]
+        )
+        for poly in polys:
+            values = np.array(poly, copy=True)
+            values[:, :3] = move(values[:, :3])
+            append(values, material)
+    return np.asarray(points), np.asarray(coords), np.asarray(mats)
+
+
 def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     """Emit new faces, UVs and PBR groups, pinning edges shared with the old exterior."""
     import numpy as np
@@ -118,13 +192,17 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         )
     uv = mesh.array(attrs["TEXCOORD_0"], "VEC2", {5126: "<f4"}, 2)
     normal = mesh.array(attrs["NORMAL"], "VEC3", {5126: "<f4"}, 3)
+    if style in ("inset", "outset"):
+        direction = -direction if style == "outset" else direction
+        patch, new_uv, new_material = _offset_panel(mesh, inside, bounds, direction, uv)
+        return _write_surface(
+            mesh, inside, bounds, patch, new_uv, new_material, uv, normal, destination
+        )
     old = mesh.indices[inside]
     xyz = mesh.grid[old]
     tex = uv[old]
     axis = abs(direction) - 1
     sign = 1 if direction > 0 else -1
-    if style == "outset":
-        sign = -sign
     axes = [a for a in range(3) if a != axis]
     axis_min, axis_max = bounds[axis] - 0.5, bounds[axis + 3] + 0.5
     exterior = np.unique(mesh.grid[mesh.indices[~inside]].reshape(-1, 3), axis=0)
@@ -208,8 +286,6 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         trim = (margin > 0.65) & (rim[ids].min(1) > 0)
         bars = np.min(np.abs(center[:, axes] - mid[axes]), axis=1) < 0.23
         pane = trim & (margin > 1.18) & ~bars
-        if style in ("inset", "outset"):
-            pane[:] = True
         if not pane.any():
             raise GenerationError("Select a larger surface to fit the insert.")
         if style == "grille":
@@ -289,6 +365,15 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     patch = np.concatenate(pieces)
     new_uv = np.concatenate(uvs)
     new_material = np.concatenate(groups)
+    return _write_surface(
+        mesh, inside, bounds, patch, new_uv, new_material, uv, normal, destination
+    )
+
+
+def _write_surface(mesh, inside, bounds, patch, new_uv, new_material, uv, normal, destination):
+    import numpy as np
+
+    attrs = mesh.primitive["attributes"]
     gltf = ((patch - 31.5) / [-64, 64, 64]).astype("<f4")
     normals = np.cross(gltf[:, 1] - gltf[:, 0], gltf[:, 2] - gltf[:, 0])
     lengths = np.linalg.norm(normals, axis=1)
