@@ -122,6 +122,18 @@ public sealed class QuestVoxelEditor : MonoBehaviour
         return true;
     }
 
+    public void SelectBox(Vector3Int low, Vector3Int high)
+    {
+        if (IsBusy || owner.IsRunning) return;
+        ClearSelection();
+        foreach (var item in cells)
+        {
+            var p = item.Key;
+            if (p.x < low.x || p.x > high.x || p.y < low.y || p.y > high.y || p.z < low.z || p.z > high.z) continue;
+            foreach (var voxel in item.Value) Select(voxel);
+        }
+    }
+
     // Grabbing a selected voxel drags the whole selection, any other voxel drags alone.
     public bool BeginDrag(GeneratedVoxel grabbed, Transform hand)
     {

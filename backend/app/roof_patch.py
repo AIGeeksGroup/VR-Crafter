@@ -20,11 +20,14 @@ class RoofMesh:
         if node.get("mesh") != 0 or any(k in node for k in ("matrix","rotation","translation","scale","skin")):
             raise GenerationError("Roof edits require the aligned static TRELLIS mesh.")
         mesh, = self.doc["meshes"]
-        self.primitive, = mesh["primitives"]
-        if self.primitive.get("mode",4) != 4 or "targets" in self.primitive:
+        primitives = mesh["primitives"]
+        self.primitive = primitives[0]
+        if any(p.get("mode",4) != 4 or "targets" in p or p["attributes"] != self.primitive["attributes"] for p in primitives):
             raise GenerationError("Roof edits require indexed triangles.")
         self.position = self.array(self.primitive["attributes"]["POSITION"], "VEC3", {5126:"<f4"}, 3)
-        self.indices = self.array(self.primitive["indices"], "SCALAR", {5123:"<u2",5125:"<u4"}, 1).reshape(-1,3)
+        groups = [self.array(p["indices"], "SCALAR", {5123:"<u2",5125:"<u4"}, 1).reshape(-1,3) for p in primitives]
+        self.indices = np.concatenate(groups)
+        self.material_ids = np.concatenate([np.full(len(f),p.get("material",-1),int) for p,f in zip(primitives,groups)])
         self.grid = self.position.astype(float) * np.array([-64,64,64]) + 31.5
 
     def array(self, index, shape, types, width):
@@ -79,9 +82,33 @@ class RoofMesh:
             raise GenerationError("The selection has no removable roof surface or covers the entire mesh.")
         return inside
 
-    def cut(self, removed, destination):
-        faces = self.patch_faces(removed)
-        self.replace(self.primitive["indices"], self.indices[~faces].reshape(-1,1))
+    def face_groups(self, indices, materials):
+        import numpy as np
+
+        groups = []
+        for material in np.unique(materials):
+            a = len(self.doc["accessors"])
+            self.doc["accessors"].append(dict(componentType=5125,type="SCALAR"))
+            self.replace(a, indices[materials==material].astype("<u4").reshape(-1,1))
+            p = dict(indices=a, attributes=self.primitive["attributes"], mode=4)
+            if material >= 0:
+                p["material"] = int(material)
+            groups.append(p)
+        self.doc["meshes"][0]["primitives"] = groups
+
+    def box_faces(self, bounds):
+        import numpy as np
+
+        xyz = self.grid[self.indices]
+        # Keep crossing triangles as the seam; never cut through exterior faces.
+        mask = ((xyz >= np.array(bounds[:3])-.5) & (xyz <= np.array(bounds[3:])+.5)).all(axis=(1,2))
+        if not mask.any() or mask.all():
+            raise GenerationError("Select a box containing part of the visible mesh.")
+        return mask
+
+    def cut(self, removed, destination, bounds=None):
+        faces = self.box_faces(bounds) if bounds else self.patch_faces(removed)
+        self.face_groups(self.indices[~faces], self.material_ids[~faces])
         self.write(destination)
 
     def refill(self, removed, candidate, destination):

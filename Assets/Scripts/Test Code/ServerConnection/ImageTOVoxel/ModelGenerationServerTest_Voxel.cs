@@ -69,11 +69,15 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     private UnityWebRequest activeRequest;
     public bool IsRunning => isRunning;
     public GameObject LoadedModel => modelRoot;
+    public void SetReferenceImage(Texture2D image) => imageToUpload = image;
     public bool HasAlignedModel => alignModelToVoxels && modelRoot != null && !modelLoadFailed;
     public string GenerationUrl => generationUrl;
     public int CurrentRevision => currentRevision;
     public bool SupportsRoofPatches => !string.IsNullOrEmpty(patchUrl);
     public bool HasPendingHole { get; private set; }
+    public bool SupportsVolumes { get; private set; }
+    public int[] HoleBounds { get; private set; }
+    public int HoleDirection { get; private set; }
     public Vector2Int HoleCenter { get; private set; }
     private string patchUrl;
     public int GeneratedVoxelCount { get; private set; }
@@ -138,6 +142,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string generation_url;
         public string patch_url;
         public bool patch_pending;
+        public bool volume_patches;
+        public int[] patch_bounds;
+        public int patch_direction;
         public int patch_x, patch_z;
         public int grid_size;
         public int voxel_count;
@@ -169,6 +176,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string operation;
         public int center_x, center_z;
         public int[] selected_ids;
+        public int[] bounds;
+        public int direction;
+        public string style;
     }
 
     [System.Serializable]
@@ -346,10 +356,12 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         yield return ApplyServerResponse(ParseServerResponse(request.downloadHandler.text));
     }
 
-    public void SubmitRoofPatch(string operation, Vector2Int center, int[] selectedIds)
+    public void SubmitRoofPatch(string operation, Vector2Int center, int[] selectedIds,
+        int[] bounds = null, int direction = 2, string style = "sample")
     {
         if (!Application.isPlaying || !CanSubmitEdits || !SupportsRoofPatches) return;
-        var patch = new PatchRequest { operation = operation, center_x = center.x, center_z = center.y, selected_ids = selectedIds };
+        var patch = new PatchRequest { operation = operation, center_x = center.x, center_z = center.y,
+            selected_ids = selectedIds, bounds = bounds, direction = direction, style = style };
         StartCoroutine(RunGenerationSafely(SubmitEditsRoutine(patch)));
     }
 
@@ -473,6 +485,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         revisionsUrl = r.revisions_url;
         patchUrl = r.patch_url;
         HasPendingHole = r.patch_pending;
+        SupportsVolumes = r.volume_patches;
+        HoleBounds = r.patch_bounds;
+        HoleDirection = r.patch_direction;
         HoleCenter = new Vector2Int(r.patch_x,r.patch_z);
         generationUrl = r.generation_url;
         currentRevision = r.revision;

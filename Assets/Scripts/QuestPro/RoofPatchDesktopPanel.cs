@@ -26,6 +26,26 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private string measuredGeneration;
     private int expectedRevision;
     private Text measurement;
+    // Roof preserves the original tool. Orthographic views use the two
+    // displayed coordinates and an independently adjustable front slice/depth.
+    private static readonly int[] Directions = { 2, 3, 1, 2, -3, -1, -2 };
+    private static readonly string[] Views = { "Roof", "Front +Z", "Right +X", "Top +Y", "Back -Z", "Left -X", "Bottom -Y" };
+    private static readonly string[] Styles = { "sample", "frame", "grille", "inset", "outset" };
+    private static readonly string[] StyleLabels = { "AI surface", "Glazed frame", "Open grille", "Inset 1 cell", "Raise 1 cell" };
+    private int view, style, slice, depth = 4;
+    private Vector2Int dragStart, dragEnd;
+    private int[] bounds;
+    private int[] visibleDepth;
+    private Button viewButton, styleButton;
+    private Slider sliceSlider, depthSlider;
+    private Text depthLabel, instructions;
+    private QuestVoxelEditor boxOwner;
+    private Texture2D chosenImage;
+    private Button imageButton;
+    private int Direction => Directions[view];
+    private int Axis => Mathf.Abs(Direction)-1;
+    private int U => Axis == 0 ? 2 : 0;
+    private int V => Axis == 1 ? 2 : 1;
 
     private void Start()
     {
@@ -40,26 +60,134 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
         scaler.referenceResolution = new Vector2(1152, 720);
         scaler.matchWidthOrHeight = 1;
-        panel = Box("Roof patch", overlay.transform, 12, 12, 248, 544);
+        panel = Box("Roof patch", overlay.transform, 12, 8, 248, 680);
         panel.gameObject.AddComponent<Image>().color = new Color(.08f,.10f,.13f,.97f);
-        Label(panel, "Click the roof to select a 5 × 5 patch", 8, 6, 232, 32, 15);
+        instructions = Label(panel, "Click the roof to select a 5 × 5 patch", 8, 6, 232, 32, 15);
         map = Box("Roof height map", panel, 12, 42, 224, 224).gameObject.AddComponent<RawImage>();
         var trigger = map.gameObject.AddComponent<EventTrigger>();
         var entry = new EventTrigger.Entry { eventID = EventTriggerType.PointerClick };
         entry.callback.AddListener(e => Pick((PointerEventData)e));
         trigger.triggers.Add(entry);
+        BindPointer(trigger, EventTriggerType.PointerDown, e => DragBox(e,true));
+        BindPointer(trigger, EventTriggerType.Drag, e => DragBox(e,false));
+        BindPointer(trigger, EventTriggerType.EndDrag, e => DragBox(e,false));
         raise = Action("Raise 1 cell", 12, 274, () => { if (QuestVoxelEditor.Active.RaiseSelection()) lastRaised = picked; });
-        clear = Action("Clear selection", 128, 274, () => QuestVoxelEditor.Active.ClearSelection());
+        clear = Action("Clear selection", 128, 274, ClearBox);
         generate = Action("Get 3D Model", 12, 314, generator.UploadImageAndGenerate);
         submit = Action("Submit Edits", 128, 314, Submit);
         deletePatch = Action("Delete patch", 12, 354, DeletePatch);
         regenerate = Action("Regenerate here", 128, 354,
-            () => generator.SubmitRoofPatch("regenerate", generator.HoleCenter, System.Array.Empty<int>()));
+            () => generator.SubmitRoofPatch("regenerate", generator.HoleCenter, System.Array.Empty<int>(),
+                generator.HoleBounds, generator.HoleDirection==0 ? 2 : generator.HoleDirection, Styles[style]));
         inspect = Action("Inspect mesh", 12, 394, InspectMesh);
+        imageButton = Action("Choose image", 128, 430, ChooseImage);
         keep = Action("Keep hole", 128, 394,
             () => generator.SubmitRoofPatch("keep", generator.HoleCenter, System.Array.Empty<int>()));
-        status = Label(panel, "", 10, 431, 228, 60, 14);
-        measurement = Label(panel, "", 10, 490, 228, 48, 14);
+        status = Label(panel, "", 8, 466, 232, 38, 13);
+        measurement = Label(panel, "", 8, 502, 232, 36, 13);
+        viewButton = Action("View: Roof", 12, 540, ChangeView);
+        styleButton = Action("AI surface", 128, 540, () => {
+            style=(style+1)%Styles.Length;
+            styleButton.GetComponentInChildren<Text>().text=StyleLabels[style];
+        });
+        depthLabel = Label(panel,"",8,578,232,26,14);
+        sliceSlider = Range("Front slice",608,0,63,0, value => { slice=(int)value; ApplyBox(); });
+        depthSlider = Range("Box depth",642,1,64,4, value => { depth=(int)value; ApplyBox(); });
+    }
+
+    private void ChooseImage()
+    {
+        string path = EditorUtility.OpenFilePanelWithFilters("Reference image", "",
+            new[] { "PNG or JPEG", "png,jpg,jpeg" });
+        if (string.IsNullOrEmpty(path)) return;
+        Texture2D next = new Texture2D(2,2);
+        try
+        {
+            if (!next.LoadImage(System.IO.File.ReadAllBytes(path)))
+                throw new System.IO.InvalidDataException("Could not decode this image.");
+            generator.SetReferenceImage(next);
+            if (chosenImage!=null) Destroy(chosenImage);
+            chosenImage=next;
+            generator.ReportStatus("Ready: "+System.IO.Path.GetFileName(path));
+        }
+        catch (System.Exception e)
+        {
+            Destroy(next);
+            generator.ReportStatus(e.Message);
+        }
+    }
+
+    private static void BindPointer(EventTrigger trigger, EventTriggerType type, System.Action<PointerEventData> action)
+    {
+        var entry = new EventTrigger.Entry { eventID = type };
+        entry.callback.AddListener(e => action((PointerEventData)e));
+        trigger.triggers.Add(entry);
+    }
+
+    private Slider Range(string name,int y,int min,int max,int value,UnityAction<float> callback)
+    {
+        Label(panel,name,6,y,78,24,13);
+        var track=Box(name,panel,88,y,146,22);
+        track.gameObject.AddComponent<Image>().color=new Color(.18f,.25f,.30f);
+        var slider=track.gameObject.AddComponent<Slider>();
+        var handle=Box("Handle",track,0,0,10,22);
+        slider.handleRect=handle;
+        slider.targetGraphic=handle.gameObject.AddComponent<Image>();
+        slider.wholeNumbers=true;
+        slider.minValue=min;
+        slider.maxValue=max;
+        slider.value=value;
+        slider.onValueChanged.AddListener(callback);
+        return slider;
+    }
+
+    private void ClearBox()
+    {
+        bounds=null;
+        boxOwner=null;
+        QuestVoxelEditor.Active?.ClearSelection();
+        version=-1;
+    }
+
+    private void ChangeView()
+    {
+        ClearBox();
+        view=(view+1)%Views.Length;
+        viewButton.GetComponentInChildren<Text>().text="View: "+Views[view];
+        instructions.text=view==0 ? "Click the roof to select a 5 × 5 patch" : "Drag across the surface. Adjust slice and depth.";
+        lastRaised=null;
+    }
+
+    private void DragBox(PointerEventData e,bool start)
+    {
+        if (view==0 || !generator.CanSubmitEdits || generator.HasPendingHole || e.button!=PointerEventData.InputButton.Left) return;
+        var rect=map.rectTransform;
+        if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(rect,e.position,e.pressEventCamera,out var point)) return;
+        var uv=Rect.PointToNormalized(rect.rect,point);
+        int n=generator.GridSize;
+        dragEnd=new Vector2Int(Mathf.Clamp((int)(uv.x*n),0,n-1),Mathf.Clamp((int)(uv.y*n),0,n-1));
+        if (start)
+        {
+            dragStart=dragEnd;
+            boxOwner=QuestVoxelEditor.Active;
+            int hit=visibleDepth[dragStart.y*n+dragStart.x];
+            if (hit>=0) { slice=hit; sliceSlider.SetValueWithoutNotify(hit); }
+        }
+        ApplyBox();
+    }
+
+    private void ApplyBox()
+    {
+        if (view==0 || !generator.CanSubmitEdits || boxOwner==null || boxOwner!=QuestVoxelEditor.Active || generator.HasPendingHole) return;
+        Vector3Int lo=default,hi=default;
+        lo[U]=Mathf.Min(dragStart.x,dragEnd.x); hi[U]=Mathf.Max(dragStart.x,dragEnd.x);
+        lo[V]=Mathf.Min(dragStart.y,dragEnd.y); hi[V]=Mathf.Max(dragStart.y,dragEnd.y);
+        int end=Mathf.Clamp(slice-System.Math.Sign(Direction)*(depth-1),0,generator.GridSize-1);
+        lo[Axis]=Mathf.Min(slice,end); hi[Axis]=Mathf.Max(slice,end);
+        bounds=new[]{lo.x,lo.y,lo.z,hi.x,hi.y,hi.z};
+        picked=new Vector2Int((lo.x+hi.x)/2,(lo.z+hi.z)/2);
+        boxOwner.SelectBox(lo,hi);
+        version=-1;
     }
 
     private static RectTransform Box(string name, Transform parent, int x, int y, int w, int h)
@@ -102,6 +230,11 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         if (!desktop) return;
         var editor = QuestVoxelEditor.Active;
         bool ready = generator.CanSubmitEdits;
+        bool canBox=ready && generator.SupportsVolumes;
+        viewButton.interactable=canBox && !generator.HasPendingHole;
+        styleButton.interactable=canBox && (generator.HasPendingHole ? generator.HoleBounds?.Length==6 : view!=0);
+        sliceSlider.interactable=depthSlider.interactable=canBox && view!=0 && !generator.HasPendingHole;
+        depthLabel.text=view==0 ? "" : $"Slice {slice}   ·   Depth {depth} cells";
         if (before != null && !generator.IsRunning)
         {
             var baseline = before;
@@ -121,6 +254,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         if (displayed != editor && !generator.IsRunning) lastRaised = null;
         if (measurement.text.Length > 0 && generator.GenerationUrl != measuredGeneration) measurement.text = "";
         generate.interactable = !generator.IsRunning;
+        imageButton.interactable = generate.interactable;
         submit.interactable = map.raycastTarget = ready && !generator.HasPendingHole;
         deletePatch.interactable = ready && generator.SupportsRoofPatches && !generator.HasPendingHole && editor.SelectionCount > 0;
         regenerate.interactable = ready && generator.SupportsRoofPatches && generator.HasPendingHole;
@@ -148,19 +282,32 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
             map.texture = texture;
         }
         var pixels = new Color32[n*n];
-        var top = new int[n*n];
+        visibleDepth = new int[n*n];
+        System.Array.Fill(visibleDepth,-1);
+        var highlights=new bool[n*n];
         System.Array.Fill(pixels, new Color32(39,47,54,255));
         editor.GetComponentsInChildren(false,voxels);
         foreach (var v in voxels)
         {
             if (v.IsOutsideGrid) continue;
-            int index = v.z*n+v.x;
-            if (v.y+1 < top[index]) continue;
-            top[index] = v.y+1;
-            pixels[index] = v.IsSelected ? QuestVoxelEditor.SelectedColor :
-                Color.Lerp(new Color(.15f,.32f,.38f), new Color(.90f,.94f,.88f), (v.y+1f)/n);
+            var cell=v.Cell;
+            int index=cell[V]*n+cell[U], d=cell[Axis];
+            highlights[index]|=v.IsSelected;
+            if (visibleDepth[index]>=0 && (d-visibleDepth[index])*Direction<0) continue;
+            visibleDepth[index]=d;
+            pixels[index]=Color.Lerp(new Color(.15f,.32f,.38f), new Color(.90f,.94f,.88f),
+                (Direction>0 ? d+1f : n-d)/n);
         }
-        if (generator.HasPendingHole)
+        for(int i=0;i<highlights.Length;i++) if(highlights[i]) pixels[i]=QuestVoxelEditor.SelectedColor;
+        int[] outline = generator.HasPendingHole ? generator.HoleBounds : bounds;
+        if ((generator.HasPendingHole || boxOwner==editor) && outline?.Length==6)
+        {
+            for (int y=outline[V]; y<=outline[V+3]; y++)
+            for (int x=outline[U]; x<=outline[U+3]; x++)
+                if (x==outline[U] || x==outline[U+3] || y==outline[V] || y==outline[V+3])
+                    pixels[y*n+x]=generator.HasPendingHole ? new Color32(255,185,65,255) : QuestVoxelEditor.SelectedColor;
+        }
+        else if (generator.HasPendingHole)
         {
             Vector2Int h = generator.HoleCenter;
             for (int z = Mathf.Max(0,h.y-2); z <= Mathf.Min(n-1,h.y+2); z++)
@@ -174,7 +321,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
 
     private void Pick(PointerEventData e)
     {
-        if (e.button != PointerEventData.InputButton.Left || !generator.CanSubmitEdits) return;
+        if (view!=0 || e.button != PointerEventData.InputButton.Left || !generator.CanSubmitEdits) return;
         var r = map.rectTransform;
         if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(r,e.position,e.pressEventCamera,out var p) || !r.rect.Contains(p)) return;
         Vector2 uv = Rect.PointToNormalized(r.rect,p);
@@ -202,7 +349,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         var ids = new List<int>(editor.SelectionCount);
         editor.GetComponentsInChildren(false,voxels);
         foreach (var voxel in voxels) if (voxel.IsSelected) ids.Add(voxel.id);
-        generator.SubmitRoofPatch("delete",picked,ids.ToArray());
+        generator.SubmitRoofPatch("delete",picked,ids.ToArray(),view==0 ? null : bounds,Direction);
     }
 
     private float[] Measure(Vector2Int cell)
@@ -230,6 +377,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private void OnDestroy()
     {
         if (texture != null) Destroy(texture);
+        if (chosenImage != null) Destroy(chosenImage);
     }
 }
 #endif

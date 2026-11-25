@@ -1,0 +1,216 @@
+"""Rebuild the interior of an axis-aligned selection in Unity grid coordinates."""
+from copy import deepcopy
+
+from .generators import GenerationError
+
+
+def _candidate_material(mesh, candidate):
+    """Copy the embedded TRELLIS PBR images and remap their document-local indices."""
+    material = deepcopy(candidate.doc["materials"][candidate.primitive["material"]])
+    material["name"] = "TRELLIS local candidate"
+    pbr = material["pbrMetallicRoughness"]
+    for slot in ("baseColorTexture", "metallicRoughnessTexture"):
+        if slot not in pbr:
+            continue
+        texture = deepcopy(candidate.doc["textures"][pbr[slot]["index"]])
+        image = deepcopy(candidate.doc["images"][texture["source"]])
+        view = candidate.doc["bufferViews"][image["bufferView"]]
+        start = view.get("byteOffset", 0)
+        mesh.binary.extend(bytes(-len(mesh.binary) % 4))
+        image["bufferView"] = len(mesh.doc["bufferViews"])
+        mesh.doc["bufferViews"].append(dict(buffer=0,byteOffset=len(mesh.binary),byteLength=view["byteLength"]))
+        mesh.binary.extend(candidate.binary[start:start+view["byteLength"]])
+        texture["source"] = len(mesh.doc.setdefault("images", []))
+        mesh.doc["images"].append(image)
+        if "sampler" in texture:
+            sampler = candidate.doc["samplers"][texture["sampler"]]
+            texture["sampler"] = len(mesh.doc.setdefault("samplers", []))
+            mesh.doc["samplers"].append(deepcopy(sampler))
+        pbr[slot]["index"] = len(mesh.doc.setdefault("textures", []))
+        mesh.doc["textures"].append(texture)
+    return material
+
+
+def _structure_material(name, rgb, metal, roughness):
+    return {"name":name, "doubleSided":True, "pbrMetallicRoughness":{
+        "baseColorFactor":[*rgb,1], "metallicFactor":metal, "roughnessFactor":roughness}}
+
+
+def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
+    """Emit new faces, UVs and PBR groups, pinning edges shared with the old exterior."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    inside = mesh.box_faces(bounds)
+    attrs = mesh.primitive["attributes"]
+    if set(attrs) != {"POSITION","NORMAL","TEXCOORD_0"}:
+        raise GenerationError("Volume variants require the static TRELLIS position, normal and UV streams.")
+    uv = mesh.array(attrs["TEXCOORD_0"],"VEC2",{5126:"<f4"},2)
+    normal = mesh.array(attrs["NORMAL"],"VEC3",{5126:"<f4"},3)
+    old = mesh.indices[inside]
+    xyz = mesh.grid[old]
+    tex = uv[old]
+    axis = abs(direction)-1
+    sign = 1 if direction>0 else -1
+    if style=="outset":
+        sign=-sign
+    axes = [a for a in range(3) if a != axis]
+    axis_min,axis_max = bounds[axis]-.5,bounds[axis+3]+.5
+    exterior = np.unique(mesh.grid[mesh.indices[~inside]].reshape(-1,3),axis=0)
+    rim_tree = cKDTree(exterior)
+
+    # Fan subdivision adds an interior vertex per original triangle. No outer
+    # edge is subdivided, including edges shared with a different UV island.
+    def fan(values):
+        middle = np.repeat(values.mean(axis=1)[:,None,:],3,axis=1)
+        return np.stack((values,np.roll(values,-1,axis=1),middle),axis=2).reshape(-1,3,values.shape[-1])
+
+    base = fan(xyz)
+    patch_uv = fan(tex)
+    old_material = np.repeat(mesh.material_ids[inside],3)
+    if style in ("frame","grille"):
+        # Bisect interior source edges on both incident faces. Never split an
+        # edge pinned to the original exterior.
+        pinned=rim_tree.query(base[:,:2].reshape(-1,3))[0].reshape(-1,2)==0
+        split=~pinned.all(1)
+        def bisect(values):
+            mid=values[split,:2].mean(1)
+            a,b,c=values[split].transpose(1,0,2)
+            return np.concatenate((values[~split],np.stack((a,mid,c),1),np.stack((mid,b,c),1)))
+        base,patch_uv=bisect(base),bisect(patch_uv)
+        old_material=np.concatenate((old_material[~split],old_material[split],old_material[split]))
+    unique, inverse = np.unique(base.reshape(-1,3),axis=0,return_inverse=True)
+    ids = inverse.reshape(-1,3)
+    rim = rim_tree.query(unique)[0]
+    depth_room = (unique[:,axis]-axis_min) if sign>0 else (axis_max-unique[:,axis])
+    # Monotone depth limit keeps even thin selections inside the specified box.
+    inset = np.minimum(np.minimum(1.0,np.maximum(0,depth_room)*.8),1.75*rim)
+    materials = mesh.doc.setdefault("materials",[])
+    material = np.empty(len(base),int)
+    retained = np.ones(len(base),bool)
+    pane = np.zeros(len(base),bool)
+    if style == "sample":
+        reference = candidate.grid
+        distance,near = cKDTree(reference).query(unique,k=min(8,len(reference)))
+        weight = 1/np.maximum(distance,1e-5)**2
+        offset = (reference[near,axis]*weight).sum(1)/weight.sum(1)-unique[:,axis]
+        limit = np.minimum(.8,rim*.35)
+        offset = np.clip(offset,-limit,limit)
+        offset = np.clip(offset,(axis_min-unique[:,axis])*.8,(axis_max-unique[:,axis])*.8)
+        # Limit local displacements on steep triangles before projecting the texture.
+        e1,e2=base[:,1]-base[:,0],base[:,2]-base[:,0]
+        orig=np.cross(e1,e2)
+        for attempt in range(48):
+            fitted=base.copy()
+            fitted[:,:,axis]+=offset[ids]
+            n=np.cross(fitted[:,1]-fitted[:,0],fitted[:,2]-fitted[:,0])
+            bad=(n*orig).sum(1)<.05*(orig*orig).sum(1)
+            if not bad.any(): break
+            offset[np.unique(ids[bad])] *= .5 if attempt<24 else 0
+        else:
+            raise GenerationError("Candidate would fold the edited surface.")
+        face_xyz=candidate.grid[candidate.indices]
+        nearest=cKDTree(face_xyz.mean(1)).query(fitted.mean(1))[1]
+        src=face_xyz[nearest]
+        source_uv=candidate.array(candidate.primitive["attributes"]["TEXCOORD_0"],"VEC2",{5126:"<f4"},2)
+        # Map each small face into a single candidate triangle's UV island.
+        vectors=np.stack((src[:,1]-src[:,0],src[:,2]-src[:,0]),axis=2)
+        coeff=(np.linalg.pinv(vectors) @ (fitted-src[:,0,None,:]).transpose(0,2,1)).transpose(0,2,1)
+        bary=np.concatenate((1-coeff.sum(2,keepdims=True),coeff),axis=2).clip(0,1)
+        sampled=(bary/bary.sum(2,keepdims=True)) @ source_uv[candidate.indices[nearest]]
+        inner=rim[ids].mean(1)>.25
+        if not inner.any():
+            raise GenerationError("Select a wider region for candidate appearance.")
+        material[:]=old_material
+        material[inner]=len(materials)
+        materials.append(_candidate_material(mesh,candidate))
+        patch_uv[inner]=sampled[inner]
+        frame_offset=pane_offset=offset
+    else:
+        center=base.mean(1)
+        mid=(np.array(bounds[:3])+bounds[3:])/2
+        half=(np.array(bounds[3:])-bounds[:3]+1)/2
+        margin=(half[axes]-np.abs(center[:,axes]-mid[axes])).min(1)
+        # Keep the input finish in the collar around the rectangular insert.
+        trim=(margin>.65) & (rim[ids].min(1)>0)
+        bars=np.min(np.abs(center[:,axes]-mid[axes]),axis=1)<.23
+        pane=trim & (margin>1.18) & ~bars
+        if style in ("inset","outset"): pane[:]=True
+        if not pane.any():
+            raise GenerationError("Select a larger surface to fit the insert.")
+        if style=="grille":
+            retained=~pane
+        material[:]=len(materials)
+        materials.append(_structure_material("Bronze frame",(.55,.24,.075),.72,.29))
+        if style in ("frame","grille"):
+            material[~trim]=old_material[~trim]
+        material[pane]=len(materials)
+        materials.append(_structure_material("Blue glazed panel",(.075,.34,.50),.35,.16))
+        frame_offset=-sign*np.minimum(.18*rim,inset*.18)
+        pane_offset=-sign*inset
+    def surface(face_ids, offsets):
+        points=unique[face_ids].copy()
+        points[...,axis]+=offsets[face_ids]
+        return points
+    output=surface(ids,frame_offset)
+    output[pane]=surface(ids[pane],pane_offset)
+    pieces=[output[retained]]
+    uvs=[patch_uv[retained]]
+    groups=[material[retained]]
+
+    if style!="sample":
+        # A riser on each step closes the frame/pane junction. Open grille
+        # apertures have reveal walls but no pane. At the outer rim, stitch to
+        # the untouched edges of the original mesh.
+        edges={}
+        for corners,is_pane in zip(ids,pane):
+            for a,b in zip(corners,np.roll(corners,-1)):
+                edges.setdefault((min(a,b),max(a,b)),[]).append((a,b,bool(is_pane)))
+        walls=[]
+        for adjacent in edges.values():
+            a,b,is_pane=adjacent[0]
+            if len(adjacent)==1:
+                if style=="grille" and is_pane: continue
+                upper=unique[[a,b]]
+                lower=surface([a,b],pane_offset if is_pane else frame_offset)
+            elif len(adjacent)==2 and is_pane!=adjacent[1][2]:
+                a,b,_=next(e for e in adjacent if not e[2])
+                upper=surface([b,a],frame_offset)
+                lower=surface([b,a],pane_offset)
+            else: continue
+            walls.extend([[upper[0],upper[1],lower[1]],[upper[0],lower[1],lower[0]]])
+        if walls:
+            walls=np.array(walls)
+            pieces.append(walls)
+            uvs.append(np.zeros((len(walls),3,2)))
+            groups.append(np.full(len(walls),len(materials)-2))
+
+    patch=np.concatenate(pieces)
+    new_uv=np.concatenate(uvs)
+    new_material=np.concatenate(groups)
+    gltf=((patch-31.5)/[-64,64,64]).astype("<f4")
+    normals=np.cross(gltf[:,1]-gltf[:,0],gltf[:,2]-gltf[:,0])
+    lengths=np.linalg.norm(normals,axis=1)
+    valid=lengths>1e-13
+    if not valid.any(): raise GenerationError("Selected region has no output triangles.")
+    new_pos=gltf[valid].reshape(-1,3)
+    new_norm=np.repeat(normals[valid]/lengths[valid,None],3,axis=0)
+    start=len(mesh.position)
+    indices=np.arange(start,start+len(new_pos),dtype="<u4").reshape(-1,3)
+    mesh.replace(attrs["POSITION"],np.concatenate((mesh.position,new_pos)))
+    mesh.replace(attrs["NORMAL"],np.concatenate((normal,new_norm.astype("<f4"))))
+    mesh.replace(attrs["TEXCOORD_0"],np.concatenate((uv,new_uv[valid].reshape(-1,2).astype("<f4"))))
+    mesh.face_groups(np.concatenate((mesh.indices[~inside],indices)),
+                     np.concatenate((mesh.material_ids[~inside],new_material[valid])))
+    mesh.write(destination)
+
+    # Resample the new surface for the editable sparse structure. Outside voxel
+    # IDs are merged by the caller; they are never reassigned here.
+    cells=set()
+    for tri in patch[valid]:
+        steps=max(1,int(np.ceil(np.linalg.norm(tri-np.roll(tri,1,axis=0),axis=1).max()*3)))
+        for i in range(steps+1):
+            points=tri[0]+(tri[1]-tri[0])*i/steps+(tri[2]-tri[0])*np.arange(steps-i+1)[:,None]/steps
+            for cell in np.floor(points+.5).astype(int):
+                cells.add(tuple(np.clip(cell,bounds[:3],bounds[3:]).tolist()))
+    return sorted(cells)

@@ -100,6 +100,9 @@ class PatchRequest(RevisionRequest):
     center_x: int
     center_z: int
     selected_ids: list[int]
+    bounds: list[int] | None = None  # Inclusive xmin,ymin,zmin,xmax,ymax,zmax
+    direction: int = 2  # signed axis of the view, 1=x, 2=y, 3=z
+    style: Literal["sample","inset","outset","frame","grille"] = "sample"
 
 
 def _error(message: str) -> dict:
@@ -139,10 +142,13 @@ def _success(request: Request, mode: str, gid: str, rev: int, voxels: list[dict]
     result["generation_url"] = f"{base}/generations/{gid}"
     if generator.model_space == "trellis_unit_cube":
         result["patch_url"] = f"{base}/generations/{gid}/patches"
+        result["volume_patches"] = True
         patch = store.load_revision(gid, rev).get("patch")
         if patch:
             result.update(patch_pending=True, patch_x=patch["center_x"], patch_z=patch["center_z"],
                           patch_count=len(patch["removed"]))
+            if patch.get("bounds"):
+                result.update(patch_bounds=patch["bounds"],patch_direction=patch["direction"])
     return result
 
 
@@ -329,7 +335,15 @@ def _patch_worker(store, generator, gid, body):
         out = store.revision_dir(gid, rev) / "model.glb"
         patch = state.get("patch")
         if body.operation == "delete":
-            removed = _roof_selection(voxels, body.center_x, body.center_z)
+            bounds = body.bounds
+            if bounds:
+                if (len(bounds)!=6 or abs(body.direction) not in (1,2,3) or
+                    any(not 0<=lo<=hi<GRID_SIZE for lo,hi in zip(bounds[:3],bounds[3:]))):
+                    raise GenerationError("Invalid 3-D selection bounds or direction.")
+                removed = [v for v in voxels if all(bounds[i]<=v[k]<=bounds[i+3] for i,k in enumerate("xyz"))]
+                if not removed: raise GenerationError("The box contains no voxels.")
+            else:
+                removed = _roof_selection(voxels, body.center_x, body.center_z)
             ids = {v["id"] for v in removed}
             if ids != set(body.selected_ids) or len(ids) != len(body.selected_ids):
                 raise GenerationError("Roof preview differs from this revision. Select the patch again.")
@@ -338,7 +352,8 @@ def _patch_worker(store, generator, gid, body):
             if patch:
                 raise GenerationError("Choose Keep hole or Regenerate here before deleting another patch.")
             patch = dict(center_x=body.center_x,center_z=body.center_z,removed=removed,source_revision=latest)
-            RoofMesh(store.model_path(gid,latest)).cut(removed,out)
+            if bounds: patch.update(bounds=bounds,direction=body.direction)
+            RoofMesh(store.model_path(gid,latest)).cut(removed,out,bounds)
             voxels = [v for v in voxels if v["id"] not in ids]
         elif body.operation == "keep":
             if not patch:
@@ -356,10 +371,20 @@ def _patch_worker(store, generator, gid, body):
             coords = [(v["x"],v["y"],v["z"]) for v in voxels+removed]
             candidate_seed = (int(store.meta(gid)["seed"])+rev) % 2147483647
             with TemporaryDirectory(dir=out.parent) as scratch:
-                candidate = Path(scratch)/"candidate.glb"
-                generator.mesh(store.image_path(gid),candidate_seed,coords,candidate)
+                candidate = None
+                if not patch.get("bounds") or body.style=="sample":
+                    candidate = Path(scratch)/"candidate.glb"
+                    generator.mesh(store.image_path(gid),candidate_seed,coords,candidate)
                 mesh = RoofMesh(store.model_path(gid,patch["source_revision"]))
-                mesh.refill(removed,candidate,out)
+                if patch.get("bounds"):
+                    from .volume_patch import rebuild_volume
+                    cells = rebuild_volume(mesh,patch["bounds"],patch["direction"],body.style,out,
+                                           RoofMesh(candidate) if candidate else None)
+                    removed = [dict(x=x,y=y,z=z,type="occupied",color="#C8C8C8") for x,y,z in cells]
+                    if len(voxels)+len(removed)>body.max_voxels:
+                        raise GenerationError("Regenerated surface exceeds Max Voxels.")
+                else:
+                    mesh.refill(removed,candidate,out)
             fresh = store.allocate_ids(gid,len(removed))
             voxels = voxels + [dict(v,id=i) for v,i in zip(removed,fresh)]
             patch = None
