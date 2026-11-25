@@ -108,13 +108,14 @@ public static class VolumeMouseValidation
         mouse=InputSystem.AddDevice<Mouse>("VolumeTestMouse");
         mouse.MakeCurrent();
         var gen=UnityEngine.Object.FindFirstObjectByType<ModelGenerationServerTest_Voxel>();
+        double started=EditorApplication.timeSinceStartup;
         yield return Click("Desktop Get 3D Model");
         Require(gen.IsRunning,"Generate did not start");
         while(gen.IsRunning) yield return null;
         Require(gen.CanSubmitEdits && gen.SupportsVolumes,gen.StatusMessage);
         var original=gen.VoxelRoot.GetComponentsInChildren<GeneratedVoxel>().ToDictionary(v=>v.id,v=>v.Cell);
         string url=gen.GenerationUrl;
-        Debug.Log("VOLUME_MOUSE generation="+url);
+        Debug.Log($"VOLUME_MOUSE generation={url} initial_seconds={EditorApplication.timeSinceStartup-started:F1}");
         for(int i=0;i<4;i++) yield return Click("Desktop View: Roof");
         yield return DragWindow();
         yield return Click("Box depth",.15f);
@@ -124,6 +125,7 @@ public static class VolumeMouseValidation
         var ids=gen.VoxelRoot.GetComponentsInChildren<GeneratedVoxel>().Where(v=>v.IsSelected).Select(v=>v.id).ToHashSet();
         Require(ids.Count>0,"Window preview was empty");
         yield return Click("Desktop AI surface"); // Glazed frame
+        started=EditorApplication.timeSinceStartup;
         yield return Click("Desktop Delete patch");
         while(gen.IsRunning) yield return null;
         Require(gen.HasPendingHole && gen.CurrentRevision==1 && gen.HoleDirection==-3,gen.StatusMessage);
@@ -132,7 +134,9 @@ public static class VolumeMouseValidation
         Require(ids.SetEquals(original.Where(k=> Enumerable.Range(0,3).All(i=>k.Value[i]>=box[i] && k.Value[i]<=box[i+3])).Select(k=>k.Key)),"Preview/volume disagreement");
         var kept=gen.VoxelRoot.GetComponentsInChildren<GeneratedVoxel>().ToDictionary(v=>v.id,v=>v.Cell);
         Require(kept.Count+ids.Count==original.Count && kept.All(k=>!ids.Contains(k.Key) && original[k.Key]==k.Value),"Deletion changed exterior IDs");
+        Debug.Log($"VOLUME_MOUSE deletion_seconds={EditorApplication.timeSinceStartup-started:F1}");
         yield return null;
+        started=EditorApplication.timeSinceStartup;
         yield return Click("Desktop Regenerate here");
         while(gen.IsRunning) yield return null;
         Require(gen.CurrentRevision==2 && !gen.HasPendingHole && gen.GenerationUrl==url,gen.StatusMessage);
@@ -141,6 +145,11 @@ public static class VolumeMouseValidation
         var filters=gen.LoadedModel.GetComponentsInChildren<MeshFilter>(true);
         int submeshes=filters.Sum(f=>f.sharedMesh.subMeshCount);
         Require(submeshes>=3,"New frame and glazing materials did not load");
-        Debug.Log($"VOLUME_MOUSE box={string.Join(",",box)} deleted={ids.Count} new={final.Count-kept.Count} kept={kept.Count} submeshes={submeshes}");
+        Debug.Log($"VOLUME_MOUSE box={string.Join(",",box)} deleted={ids.Count} new={final.Count-kept.Count} kept={kept.Count} submeshes={submeshes} refill_seconds={EditorApplication.timeSinceStartup-started:F1}");
+        yield return null;
+        yield return Click("Desktop Inspect mesh");
+        Require(Selection.activeGameObject==gen.LoadedModel && SceneVisibilityManager.instance.IsCurrentStageIsolated(),
+                "Scene inspection did not isolate the new model");
+        SceneVisibilityManager.instance.ExitIsolation();
     }
 }
