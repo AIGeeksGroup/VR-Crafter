@@ -36,6 +36,62 @@ def _structure_material(name, rgb, metal, roughness):
         "baseColorFactor":[*rgb,1], "metallicFactor":metal, "roughnessFactor":roughness}}
 
 
+def _cut_frame_lines(xyz, tex, source_material, exterior, bounds, axes):
+    """Split triangles at the jambs and rails so the new frame has straight edges."""
+    import numpy as np
+
+    fixed = {tuple(p) for p in exterior}
+    planes = []
+    for axis in axes:
+        low, high = bounds[axis]-.5, bounds[axis+3]+.5
+        mid = (low+high)/2
+        for value in (low+.65, low+1.18, mid-.23, mid+.23, high-1.18, high-.65):
+            if low < value < high:
+                planes.append((axis,value))
+    triangles, material_ids = [], []
+    for face, uv, material in zip(xyz,tex,source_material):
+        # Barycentric weights let us identify and preserve any original rim
+        # edge. Unedited neighboring triangles do not gain a T-junction.
+        vertices = np.column_stack((face,uv,np.eye(3)))
+        polygons = [list(vertices)]
+        for axis,plane in planes:
+            if face[:,axis].min()>=plane or face[:,axis].max()<=plane:
+                continue
+            split = []
+            for polygon in polygons:
+                values=[p[axis]-plane for p in polygon]
+                if min(values)>=-1e-9 or max(values)<=1e-9:
+                    split.append(polygon)
+                    continue
+                left,right=[],[]
+                for a,b in zip(polygon,polygon[1:]+polygon[:1]):
+                    da,db=a[axis]-plane,b[axis]-plane
+                    if da<=0: left.append(a)
+                    if da>=0: right.append(a)
+                    if da*db<0:
+                        point=(db*a-da*b)/(db-da)
+                        point[axis]=plane
+                        left.append(point); right.append(point)
+                split.extend(p for p in (left,right) if len(p)>=3)
+            polygons=split
+        for polygon in polygons:
+            for j,p in enumerate(polygon):
+                on_edge=np.where(p[5:]<1e-9)[0]
+                if len(on_edge)==1:
+                    ends=[k for k in range(3) if k!=on_edge[0]]
+                    if all(tuple(face[k]) in fixed for k in ends):
+                        polygon[j]=vertices[ends[int(p[5+ends[1]]>p[5+ends[0]])]]
+            for j in range(1,len(polygon)-1):
+                triangles.append((polygon[0],polygon[j],polygon[j+1]))
+                material_ids.append(material)
+    data=np.array(triangles)
+    # Canonical float32 GLB positions reunite intersections on shared edges.
+    positions=((data[:,:,:3]-31.5)/[-64,64,64]).astype("<f4")*[-64,64,64]+31.5
+    area=np.cross(positions[:,1]-positions[:,0],positions[:,2]-positions[:,0])
+    keep=np.linalg.norm(area,axis=1)>1e-10
+    return positions[keep],data[keep,:,3:5],np.asarray(material_ids)[keep]
+
+
 def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     """Emit new faces, UVs and PBR groups, pinning edges shared with the old exterior."""
     import numpy as np
@@ -69,16 +125,7 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     patch_uv = fan(tex)
     old_material = np.repeat(mesh.material_ids[inside],3)
     if style in ("frame","grille"):
-        # Bisect interior source edges on both incident faces. Never split an
-        # edge pinned to the original exterior.
-        pinned=rim_tree.query(base[:,:2].reshape(-1,3))[0].reshape(-1,2)==0
-        split=~pinned.all(1)
-        def bisect(values):
-            mid=values[split,:2].mean(1)
-            a,b,c=values[split].transpose(1,0,2)
-            return np.concatenate((values[~split],np.stack((a,mid,c),1),np.stack((mid,b,c),1)))
-        base,patch_uv=bisect(base),bisect(patch_uv)
-        old_material=np.concatenate((old_material[~split],old_material[split],old_material[split]))
+        base,patch_uv,old_material=_cut_frame_lines(xyz,tex,mesh.material_ids[inside],exterior,bounds,axes)
     unique, inverse = np.unique(base.reshape(-1,3),axis=0,return_inverse=True)
     ids = inverse.reshape(-1,3)
     rim = rim_tree.query(unique)[0]
@@ -141,11 +188,11 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         if style=="grille":
             retained=~pane
         material[:]=len(materials)
-        materials.append(_structure_material("Bronze frame",(.55,.24,.075),.72,.29))
+        materials.append(_structure_material("Bronze frame",(.34,.16,.055),.72,.29))
         if style in ("frame","grille"):
             material[~trim]=old_material[~trim]
         material[pane]=len(materials)
-        materials.append(_structure_material("Blue glazed panel",(.075,.34,.50),.35,.16))
+        materials.append(_structure_material("Blue glazed panel",(.14,.30,.38),.35,.16))
         frame_offset=-sign*np.minimum(.18*rim,inset*.18)
         pane_offset=-sign*inset
     def surface(face_ids, offsets):

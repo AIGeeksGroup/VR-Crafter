@@ -364,7 +364,7 @@ def _patch_worker(store, generator, gid, body):
             if not patch:
                 raise GenerationError("This revision has no saved hole.")
             removed = patch["removed"]
-            if len(voxels)+len(removed) > body.max_voxels:
+            if not patch.get("bounds") and len(voxels)+len(removed) > body.max_voxels:
                 raise GenerationError("Raise Max Voxels before regenerating this patch.")
             # Restore the local sparse scaffold with fresh IDs. TRELLIS proposes
             # detail using the reference image and the full structure as context.

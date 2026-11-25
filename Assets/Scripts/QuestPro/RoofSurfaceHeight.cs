@@ -10,11 +10,15 @@ internal static class RoofSurfaceHeight
 {
     private const int Samples = 9;
 
-    internal static float[] Measure(ModelGenerationServerTest_Voxel generator, Vector2Int cell)
+    internal static float[] Measure(ModelGenerationServerTest_Voxel generator, Vector2Int cell, int direction = 2)
     {
         var highest = new float[Samples*Samples];
         Array.Fill(highest, float.NegativeInfinity);
-        Vector3 center = GeneratedVoxel.GridToLocal(new Vector3Int(cell.x,0,cell.y), generator.GridSize, generator.VoxelSize);
+        int axis=Mathf.Abs(direction)-1, u=axis==0 ? 2 : 0, v=axis==1 ? 2 : 1;
+        Vector3Int gridCenter=default;
+        gridCenter[u]=cell.x;
+        gridCenter[v]=cell.y;
+        Vector3 center = GeneratedVoxel.GridToLocal(gridCenter, generator.GridSize, generator.VoxelSize);
         var worldToCell = Matrix4x4.Scale(Vector3.one / generator.VoxelSize) *
                           Matrix4x4.Translate(-center) * generator.VoxelRoot.worldToLocalMatrix;
         foreach (var filter in generator.LoadedModel.GetComponentsInChildren<MeshFilter>())
@@ -27,7 +31,11 @@ internal static class RoofSurfaceHeight
             source.GetVertices(vertices);
             var transform = worldToCell * filter.transform.localToWorldMatrix;
             var positions = new Vector3[vertices.Length];
-            for (int i=0; i<positions.Length; i++) positions[i] = transform.MultiplyPoint3x4(vertices[i]);
+            for (int i=0; i<positions.Length; i++)
+            {
+                var p=transform.MultiplyPoint3x4(vertices[i]);
+                positions[i]=new Vector3(p[u],System.Math.Sign(direction)*p[axis],p[v]);
+            }
             for (int sub=0; sub<source.subMeshCount; sub++)
             {
                 var part = source.GetSubMesh(sub);
@@ -62,15 +70,15 @@ internal static class RoofSurfaceHeight
         }
     }
 
-    internal static string Compare(float[] before,float[] after,Vector2Int cell)
+    internal static string Compare(float[] before,float[] after,Vector2Int cell,string label="Roof")
     {
         var changes = new List<float>(before.Length);
         for (int i=0; i<before.Length; i++)
             if (!float.IsInfinity(before[i]) && !float.IsInfinity(after[i])) changes.Add(after[i]-before[i]);
-        if (changes.Count==0) return $"Roof {cell}: no paired surface samples.";
+        if (changes.Count==0) return $"{label} {cell}: no paired surface samples.";
         changes.Sort();
         float median = .5f*(changes[(changes.Count-1)/2]+changes[changes.Count/2]);
-        return $"Roof {cell}: {median:+0.00;-0.00;0.00} cells (median, {changes.Count}/{before.Length} samples).";
+        return $"{label} {cell}: {median:+0.00;-0.00;0.00} cells (median, {changes.Count}/{before.Length} samples).";
     }
 }
 #endif

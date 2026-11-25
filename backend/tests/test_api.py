@@ -411,3 +411,13 @@ def test_model_error_when_no_glb(client):
     fake.skip_glb = True
     r = post_generate(client)
     assert r["model_error"] == "No GLB was produced." and "model_url" not in r
+
+
+@pytest.mark.parametrize("bounds,direction", [([0,0,0,64,4,4],3),([8,4,0,2,8,4],-3),
+                                               ([0,0,0,3,4,4],0),([1,2,3],2)])
+def test_invalid_volume_does_not_advance_revision(client,bounds,direction):
+    r=post_generate(client)
+    result=client.post(urlparse(r["patch_url"]).path,json=dict(operation="delete",base_revision=0,
+        max_voxels=65536,voxels=r["voxels"],selected_ids=[0],center_x=0,center_z=0,bounds=bounds,direction=direction)).json()
+    assert result["status"]=="error"
+    assert client.app.state.store.latest_revision(r["generation_id"])==0

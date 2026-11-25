@@ -42,6 +42,10 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private QuestVoxelEditor boxOwner;
     private Texture2D chosenImage;
     private Button imageButton;
+    private float[] volumeBaseline;
+    private string volumeGeneration;
+    private int volumeDirection, volumeRevision;
+    private Vector2Int volumePoint;
     private int Direction => Directions[view];
     private int Axis => Mathf.Abs(Direction)-1;
     private int U => Axis == 0 ? 2 : 0;
@@ -71,7 +75,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         BindPointer(trigger, EventTriggerType.PointerDown, e => DragBox(e,true));
         BindPointer(trigger, EventTriggerType.Drag, e => DragBox(e,false));
         BindPointer(trigger, EventTriggerType.EndDrag, e => DragBox(e,false));
-        raise = Action("Raise 1 cell", 12, 274, () => { if (QuestVoxelEditor.Active.RaiseSelection()) lastRaised = picked; });
+        raise = Action("Raise 1 cell", 12, 274, () => { if (QuestVoxelEditor.Active.RaiseSelection() && view==0) lastRaised = picked; });
         clear = Action("Clear selection", 128, 274, ClearBox);
         generate = Action("Get 3D Model", 12, 314, generator.UploadImageAndGenerate);
         submit = Action("Submit Edits", 128, 314, Submit);
@@ -81,8 +85,10 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
                 generator.HoleBounds, generator.HoleDirection==0 ? 2 : generator.HoleDirection, Styles[style]));
         inspect = Action("Inspect mesh", 12, 394, InspectMesh);
         imageButton = Action("Choose image", 128, 430, ChooseImage);
-        keep = Action("Keep hole", 128, 394,
-            () => generator.SubmitRoofPatch("keep", generator.HoleCenter, System.Array.Empty<int>()));
+        keep = Action("Keep hole", 128, 394, () => {
+            volumeBaseline=null;
+            generator.SubmitRoofPatch("keep", generator.HoleCenter, System.Array.Empty<int>());
+        });
         status = Label(panel, "", 8, 466, 232, 38, 13);
         measurement = Label(panel, "", 8, 502, 232, 36, 13);
         viewButton = Action("View: Roof", 12, 540, ChangeView);
@@ -253,6 +259,18 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         }
         if (displayed != editor && !generator.IsRunning) lastRaised = null;
         if (measurement.text.Length > 0 && generator.GenerationUrl != measuredGeneration) measurement.text = "";
+        if (volumeBaseline!=null && ready && !generator.HasPendingHole && generator.CurrentRevision==volumeRevision+2 &&
+            generator.GenerationUrl==volumeGeneration && generator.HasAlignedModel)
+        {
+            var after=Measure(volumePoint,volumeDirection);
+            if (after!=null)
+            {
+                measuredGeneration=volumeGeneration;
+                measurement.text=RoofSurfaceHeight.Compare(volumeBaseline,after,volumePoint,"Surface");
+                Debug.Log("[Volume patch] "+measurement.text);
+            }
+            volumeBaseline=null;
+        }
         generate.interactable = !generator.IsRunning;
         imageButton.interactable = generate.interactable;
         submit.interactable = map.raycastTarget = ready && !generator.HasPendingHole;
@@ -349,12 +367,20 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         var ids = new List<int>(editor.SelectionCount);
         editor.GetComponentsInChildren(false,voxels);
         foreach (var voxel in voxels) if (voxel.IsSelected) ids.Add(voxel.id);
+        if(view!=0 && bounds!=null && generator.HasAlignedModel)
+        {
+            volumePoint=new Vector2Int((bounds[U]+bounds[U+3])/2,(bounds[V]+bounds[V+3])/2);
+            volumeDirection=Direction;
+            volumeGeneration=generator.GenerationUrl;
+            volumeRevision=generator.CurrentRevision;
+            volumeBaseline=Measure(volumePoint,Direction);
+        }
         generator.SubmitRoofPatch("delete",picked,ids.ToArray(),view==0 ? null : bounds,Direction);
     }
 
-    private float[] Measure(Vector2Int cell)
+    private float[] Measure(Vector2Int cell,int direction=2)
     {
-        try { return RoofSurfaceHeight.Measure(generator,cell); }
+        try { return RoofSurfaceHeight.Measure(generator,cell,direction); }
         catch (System.Exception error)
         {
             measurement.text = "Surface measurement unavailable.";
