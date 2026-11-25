@@ -14,6 +14,9 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private Canvas canvas;
     private RectTransform panel;
     private RawImage map;
+    private RawImage surfaceMap;
+    private string surfaceKey;
+    private Texture2D surfaceTexture;
     private Texture2D texture;
     private Button generate, raise, clear, submit, inspect;
     private Button deletePatch, regenerate, keep;
@@ -42,6 +45,11 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private QuestVoxelEditor boxOwner;
     private Texture2D chosenImage;
     private Button imageButton;
+    private Button contourButton;
+    private bool lasso;
+    private int lassoOrigin;
+    private readonly List<Vector2Int> path = new();
+    private PatchDescriptionPanel descriptionPanel;
     private float[] volumeBaseline;
     private string volumeGeneration;
     private int volumeDirection, volumeRevision;
@@ -67,6 +75,9 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         panel = Box("Roof patch", overlay.transform, 12, 8, 248, 680);
         panel.gameObject.AddComponent<Image>().color = new Color(.08f,.10f,.13f,.97f);
         instructions = Label(panel, "Click the roof to select a 5 × 5 patch", 8, 6, 232, 32, 15);
+        surfaceMap = Box("Textured surface", panel, 12, 42, 224, 224).gameObject.AddComponent<RawImage>();
+        surfaceMap.raycastTarget=false;
+        surfaceMap.enabled=false;
         map = Box("Roof height map", panel, 12, 42, 224, 224).gameObject.AddComponent<RawImage>();
         var trigger = map.gameObject.AddComponent<EventTrigger>();
         var entry = new EventTrigger.Entry { eventID = EventTriggerType.PointerClick };
@@ -89,6 +100,14 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
             volumeBaseline=null;
             generator.SubmitRoofPatch("keep", generator.HoleCenter, System.Array.Empty<int>());
         });
+        contourButton=Action("Tool: Box",12,430,() => {
+            ClearBox();
+            lasso=!lasso;
+            contourButton.GetComponentInChildren<Text>().text=lasso ? "Tool: Lasso" : "Tool: Box";
+            instructions.text=lasso ? "Trace an outline; depth follows each visible column." : "Drag across the surface. Adjust slice and depth.";
+        });
+        descriptionPanel=overlay.AddComponent<PatchDescriptionPanel>();
+        descriptionPanel.Initialize(generator);
         status = Label(panel, "", 8, 466, 232, 38, 13);
         measurement = Label(panel, "", 8, 502, 232, 36, 13);
         viewButton = Action("View: Roof", 12, 540, ChangeView);
@@ -149,6 +168,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
 
     private void ClearBox()
     {
+        path.Clear();
         bounds=null;
         boxOwner=null;
         QuestVoxelEditor.Active?.ClearSelection();
@@ -160,7 +180,8 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         ClearBox();
         view=(view+1)%Views.Length;
         viewButton.GetComponentInChildren<Text>().text="View: "+Views[view];
-        instructions.text=view==0 ? "Click the roof to select a 5 × 5 patch" : "Drag across the surface. Adjust slice and depth.";
+        instructions.text=view==0 ? "Click the roof to select a 5 × 5 patch" :
+            lasso ? "Trace an outline; depth follows each visible column." : "Drag across the surface. Adjust slice and depth.";
         lastRaised=null;
     }
 
@@ -174,17 +195,21 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         dragEnd=new Vector2Int(Mathf.Clamp((int)(uv.x*n),0,n-1),Mathf.Clamp((int)(uv.y*n),0,n-1));
         if (start)
         {
+            path.Clear();
             dragStart=dragEnd;
             boxOwner=QuestVoxelEditor.Active;
             int hit=visibleDepth[dragStart.y*n+dragStart.x];
             if (hit>=0) { slice=hit; sliceSlider.SetValueWithoutNotify(hit); }
+            lassoOrigin=slice;
         }
+        if (lasso && (path.Count==0 || path[path.Count-1]!=dragEnd) && path.Count<1024) path.Add(dragEnd);
         ApplyBox();
     }
 
     private void ApplyBox()
     {
         if (view==0 || !generator.CanSubmitEdits || boxOwner==null || boxOwner!=QuestVoxelEditor.Active || generator.HasPendingHole) return;
+        if(lasso) { ApplyContour(); return; }
         Vector3Int lo=default,hi=default;
         lo[U]=Mathf.Min(dragStart.x,dragEnd.x); hi[U]=Mathf.Max(dragStart.x,dragEnd.x);
         lo[V]=Mathf.Min(dragStart.y,dragEnd.y); hi[V]=Mathf.Max(dragStart.y,dragEnd.y);
@@ -194,6 +219,72 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         picked=new Vector2Int((lo.x+hi.x)/2,(lo.z+hi.z)/2);
         boxOwner.SelectBox(lo,hi);
         version=-1;
+    }
+
+    private bool Encloses(int x,int y)
+    {
+        bool inside=false;
+        for(int i=0,j=path.Count-1;i<path.Count;j=i++)
+        {
+            var a=path[j]; var b=path[i];
+            int cross=(b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
+            if(cross==0 && x>=Mathf.Min(a.x,b.x) && x<=Mathf.Max(a.x,b.x) && y>=Mathf.Min(a.y,b.y) && y<=Mathf.Max(a.y,b.y)) return true;
+            if((a.y>y)!=(b.y>y) && (cross>0)==(b.y>a.y)) inside=!inside;
+        }
+        return inside;
+    }
+
+    private void ApplyContour()
+    {
+        int n=generator.GridSize;
+        version=-1;
+        bounds=null;
+        // A straight drag is an unfinished lasso, including paths sampled at
+        // several collinear cells.
+        if(path.Count<3 || !path.Exists(p=>(p.x-path[0].x)*(path[1].y-path[0].y)!=(p.y-path[0].y)*(path[1].x-path[0].x)))
+        { boxOwner.ClearSelection(); return; }
+        var lows=new int[n*n]; var highs=new int[n*n];
+        System.Array.Fill(highs,-1);
+        var lo=new Vector3Int(n,n,n); var hi=new Vector3Int(-1,-1,-1);
+        for(int y=0;y<n;y++)
+        for(int x=0;x<n;x++)
+        {
+            int i=y*n+x;
+            if(visibleDepth[i]<0 || !Encloses(x,y)) continue;
+            int front=visibleDepth[i]+slice-lassoOrigin;
+            int end=front-System.Math.Sign(Direction)*(depth-1);
+            lows[i]=Mathf.Max(0,Mathf.Min(front,end)); highs[i]=Mathf.Min(n-1,Mathf.Max(front,end));
+            if(lows[i]>highs[i]) continue;
+            lo[U]=Mathf.Min(lo[U],x); hi[U]=Mathf.Max(hi[U],x);
+            lo[V]=Mathf.Min(lo[V],y); hi[V]=Mathf.Max(hi[V],y);
+            lo[Axis]=Mathf.Min(lo[Axis],lows[i]); hi[Axis]=Mathf.Max(hi[Axis],highs[i]);
+        }
+        boxOwner.SelectDepthColumns(U,V,Axis,n,lows,highs);
+        if(boxOwner.SelectionCount==0) return;
+        bounds=new[]{lo.x,lo.y,lo.z,hi.x,hi.y,hi.z};
+        picked=new Vector2Int((lo.x+hi.x)/2,(lo.z+hi.z)/2);
+    }
+
+    private int[] PackContour()
+    {
+        if(!lasso || view==0) return null;
+        var packed=new int[path.Count*2];
+        for(int i=0;i<path.Count;i++) { packed[i*2]=path[i].x; packed[i*2+1]=path[i].y; }
+        return packed;
+    }
+
+    private static void DrawContour(Color32[] pixels,int n,int[] points,Color32 color)
+    {
+        for(int i=0;i<points.Length;i+=2)
+        {
+            int j=(i+2)%points.Length, x=points[i],y=points[i+1];
+            int dx=points[j]-x,dy=points[j+1]-y,steps=Mathf.Max(Mathf.Abs(dx),Mathf.Abs(dy));
+            for(int k=0;k<=steps;k++)
+            {
+                float t=steps==0 ? 0 : (float)k/steps;
+                pixels[Mathf.RoundToInt(y+t*dy)*n+Mathf.RoundToInt(x+t*dx)]=color;
+            }
+        }
     }
 
     private static RectTransform Box(string name, Transform parent, int x, int y, int w, int h)
@@ -236,7 +327,15 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         if (!desktop) return;
         var editor = QuestVoxelEditor.Active;
         bool ready = generator.CanSubmitEdits;
+        string wanted=lasso && view!=0 && ready && generator.SupportsContourDesign ?
+            $"{generator.GenerationUrl}/revisions/{generator.CurrentRevision}/views/{Direction}.png" : null;
+        if(surfaceKey!=wanted)
+        {
+            surfaceKey=wanted; surfaceMap.enabled=false; version=-1;
+            if(wanted!=null) StartCoroutine(LoadSurfaceView(wanted));
+        }
         bool canBox=ready && generator.SupportsVolumes;
+        contourButton.interactable=canBox && view!=0 && !generator.HasPendingHole && generator.SupportsContourDesign;
         viewButton.interactable=canBox && !generator.HasPendingHole;
         styleButton.interactable=canBox && (generator.HasPendingHole ? generator.HoleBounds?.Length==6 : view!=0);
         sliceSlider.interactable=depthSlider.interactable=canBox && view!=0 && !generator.HasPendingHole;
@@ -316,9 +415,16 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
             pixels[index]=Color.Lerp(new Color(.15f,.32f,.38f), new Color(.90f,.94f,.88f),
                 (Direction>0 ? d+1f : n-d)/n);
         }
-        for(int i=0;i<highlights.Length;i++) if(highlights[i]) pixels[i]=QuestVoxelEditor.SelectedColor;
+        for(int i=0;i<highlights.Length;i++)
+        {
+            if(highlights[i]) pixels[i]=surfaceMap.enabled ? new Color32(255,75,205,140) : QuestVoxelEditor.SelectedColor;
+            else if(surfaceMap.enabled) pixels[i]=new Color32(0,0,0,0);
+        }
         int[] outline = generator.HasPendingHole ? generator.HoleBounds : bounds;
-        if ((generator.HasPendingHole || boxOwner==editor) && outline?.Length==6)
+        var curve=generator.HasPendingHole ? generator.HoleContour : boxOwner==editor ? PackContour() : null;
+        if(curve!=null && curve.Length>=2)
+            DrawContour(pixels,n,curve,generator.HasPendingHole ? new Color32(255,185,65,255) : new Color32(100,241,255,255));
+        else if ((generator.HasPendingHole || boxOwner==editor) && outline?.Length==6)
         {
             for (int y=outline[V]; y<=outline[V+3]; y++)
             for (int x=outline[U]; x<=outline[U+3]; x++)
@@ -345,6 +451,19 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
         Vector2 uv = Rect.PointToNormalized(r.rect,p);
         picked = new Vector2Int(Mathf.FloorToInt(uv.x*generator.GridSize), Mathf.FloorToInt(uv.y*generator.GridSize));
         QuestVoxelEditor.Active.SelectRoofPatch(picked.x,picked.y);
+    }
+
+    private System.Collections.IEnumerator LoadSurfaceView(string url)
+    {
+        using(var r=UnityEngine.Networking.UnityWebRequestTexture.GetTexture(url))
+        {
+            r.timeout=30;
+            yield return r.SendWebRequest();
+            if(surfaceKey!=url || r.result!=UnityEngine.Networking.UnityWebRequest.Result.Success) yield break;
+            if(surfaceTexture!=null) Destroy(surfaceTexture);
+            surfaceTexture=UnityEngine.Networking.DownloadHandlerTexture.GetContent(r);
+            surfaceMap.texture=surfaceTexture; surfaceMap.enabled=true; version=-1;
+        }
     }
 
     private void Submit()
@@ -375,7 +494,8 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
             volumeRevision=generator.CurrentRevision;
             volumeBaseline=Measure(volumePoint,Direction);
         }
-        generator.SubmitRoofPatch("delete",picked,ids.ToArray(),view==0 ? null : bounds,Direction);
+        generator.SubmitRoofPatch("delete",picked,ids.ToArray(),view==0 ? null : bounds,Direction,
+            contour:PackContour(),depth:depth,offset:slice-lassoOrigin);
     }
 
     private float[] Measure(Vector2Int cell,int direction=2)
@@ -403,6 +523,7 @@ public sealed class RoofPatchDesktopPanel : MonoBehaviour
     private void OnDestroy()
     {
         if (texture != null) Destroy(texture);
+        if(surfaceTexture!=null) Destroy(surfaceTexture);
         if (chosenImage != null) Destroy(chosenImage);
     }
 }

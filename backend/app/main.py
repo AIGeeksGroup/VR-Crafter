@@ -14,7 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .generation_store import GenerationStore
 from .generators import FixtureGenerator, GenerationError, find_local_model
@@ -102,7 +102,29 @@ class PatchRequest(RevisionRequest):
     selected_ids: list[int]
     bounds: list[int] | None = None  # Inclusive xmin,ymin,zmin,xmax,ymax,zmax
     direction: int = 2  # signed axis of the view, 1=x, 2=y, 3=z
-    style: Literal["sample","inset","outset","frame","grille"] = "sample"
+    style: Literal["sample","inset","outset","frame","grille","described","image_relief"] = "sample"
+    contour: list[int] | None = Field(default=None,max_length=2048)
+    depth: int = 4
+    offset: int = 0
+    description: str = Field(default="",max_length=500)
+    preview_png: str = Field(default="",max_length=3200000)
+
+
+class Brief(BaseModel):
+    text: str = Field(min_length=1,max_length=500)
+
+
+@app.post("/design/preview")
+def preview_design(brief: Brief):
+    import base64
+    from .design import parse_description, preview
+    try:
+        spec=parse_description(brief.text)
+        summary=f'{spec["shape"]} {spec["material"]} {spec["kind"]}'
+        if spec["kind"]=="window": summary+=f' / {spec["tint"]} glazed panes'
+        return dict(status="done",summary=summary,spec=spec,preview_png=base64.b64encode(preview(spec)).decode())
+    except Exception as exc:
+        return _failure(exc)
 
 
 def _error(message: str) -> dict:
@@ -143,12 +165,16 @@ def _success(request: Request, mode: str, gid: str, rev: int, voxels: list[dict]
     if generator.model_space == "trellis_unit_cube":
         result["patch_url"] = f"{base}/generations/{gid}/patches"
         result["volume_patches"] = True
+        result["contour_design"] = True
+        result["design_url"] = f"{base}/design/preview"
         patch = store.load_revision(gid, rev).get("patch")
         if patch:
             result.update(patch_pending=True, patch_x=patch["center_x"], patch_z=patch["center_z"],
                           patch_count=len(patch["removed"]))
             if patch.get("bounds"):
                 result.update(patch_bounds=patch["bounds"],patch_direction=patch["direction"])
+            if patch.get("contour"):
+                result.update(patch_contour=patch["contour"],patch_depth=patch["depth"],patch_offset=patch["offset"])
     return result
 
 
@@ -336,7 +362,12 @@ def _patch_worker(store, generator, gid, body):
         patch = state.get("patch")
         if body.operation == "delete":
             bounds = body.bounds
-            if bounds:
+            columns=None
+            if body.contour:
+                from .contour import selection
+                removed,columns,actual=selection(voxels,body.contour,body.direction,body.depth,body.offset)
+                if bounds!=actual: raise GenerationError("Contour depth preview no longer matches this revision.")
+            elif bounds:
                 if (len(bounds)!=6 or abs(body.direction) not in (1,2,3) or
                     any(not 0<=lo<=hi<GRID_SIZE for lo,hi in zip(bounds[:3],bounds[3:]))):
                     raise GenerationError("Invalid 3-D selection bounds or direction.")
@@ -353,7 +384,8 @@ def _patch_worker(store, generator, gid, body):
                 raise GenerationError("Choose Keep hole or Regenerate here before deleting another patch.")
             patch = dict(center_x=body.center_x,center_z=body.center_z,removed=removed,source_revision=latest)
             if bounds: patch.update(bounds=bounds,direction=body.direction)
-            RoofMesh(store.model_path(gid,latest)).cut(removed,out,bounds)
+            if columns: patch.update(contour=body.contour,columns=columns,depth=body.depth,offset=body.offset)
+            RoofMesh(store.model_path(gid,latest)).cut(removed,out,bounds,columns,body.direction)
             voxels = [v for v in voxels if v["id"] not in ids]
         elif body.operation == "keep":
             if not patch:
@@ -364,6 +396,11 @@ def _patch_worker(store, generator, gid, body):
             if not patch:
                 raise GenerationError("This revision has no saved hole.")
             removed = patch["removed"]
+            from .design import parse_description,read_preview
+            design=parse_description(body.description) if body.style=="described" else None
+            image=read_preview(body.preview_png) if body.style=="image_relief" else None
+            if (design or image is not None) and not patch.get("bounds"):
+                raise GenerationError("Use a volume or contour for described edits.")
             if not patch.get("bounds") and len(voxels)+len(removed) > body.max_voxels:
                 raise GenerationError("Raise Max Voxels before regenerating this patch.")
             # Restore the local sparse scaffold with fresh IDs. TRELLIS proposes
@@ -379,7 +416,8 @@ def _patch_worker(store, generator, gid, body):
                 if patch.get("bounds"):
                     from .volume_patch import rebuild_volume
                     cells = rebuild_volume(mesh,patch["bounds"],patch["direction"],body.style,out,
-                                           RoofMesh(candidate) if candidate else None)
+                                           RoofMesh(candidate) if candidate else None,columns=patch.get("columns"),
+                                           design=design,image=image)
                     removed = [dict(x=x,y=y,z=z,type="occupied",color="#C8C8C8") for x,y,z in cells]
                     if len(voxels)+len(removed)>body.max_voxels:
                         raise GenerationError("Regenerated surface exceeds Max Voxels.")
@@ -422,3 +460,18 @@ def get_revision_model(generation_id: str, revision: int, request: Request) -> F
     if path is None:
         raise HTTPException(status_code=404, detail="No GLB for this revision.")
     return FileResponse(path=path, media_type="model/gltf-binary", filename="model.glb")
+
+
+@app.get("/generations/{generation_id}/revisions/{revision}/views/{direction}.png")
+def surface_view(generation_id:str,revision:int,direction:int,request:Request):
+    from fastapi.responses import Response
+    from .design import image_bytes
+    from .orthographic import projection
+    from PIL import Image
+    if abs(direction) not in (1,2,3): raise HTTPException(400,"Invalid view direction.")
+    try: path=request.app.state.store.model_path(generation_id,revision)
+    except KeyError: path=None
+    if path is None: raise HTTPException(404,"No mesh for this revision.")
+    _,_,rgb=projection(RoofMesh(path),direction)
+    return Response(image_bytes(Image.fromarray(rgb[::-1])),media_type="image/png",
+                    headers={"Cache-Control":"private,max-age=86400,immutable"})

@@ -76,6 +76,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     public bool SupportsRoofPatches => !string.IsNullOrEmpty(patchUrl);
     public bool HasPendingHole { get; private set; }
     public bool SupportsVolumes { get; private set; }
+    public bool SupportsContourDesign { get; private set; }
+    public string DesignUrl { get; private set; }
+    public int[] HoleContour { get; private set; }
     public int[] HoleBounds { get; private set; }
     public int HoleDirection { get; private set; }
     public Vector2Int HoleCenter { get; private set; }
@@ -143,6 +146,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string patch_url;
         public bool patch_pending;
         public bool volume_patches;
+        public bool contour_design;
+        public string design_url;
+        public int[] patch_contour;
         public int[] patch_bounds;
         public int patch_direction;
         public int patch_x, patch_z;
@@ -179,6 +185,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public int[] bounds;
         public int direction;
         public string style;
+        public int[] contour;
+        public int depth, offset;
+        public string description, preview_png;
     }
 
     [System.Serializable]
@@ -357,11 +366,13 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     }
 
     public void SubmitRoofPatch(string operation, Vector2Int center, int[] selectedIds,
-        int[] bounds = null, int direction = 2, string style = "sample")
+        int[] bounds = null, int direction = 2, string style = "sample", int[] contour = null,
+        int depth = 4, int offset = 0, string description = "", string previewPng = "")
     {
         if (!Application.isPlaying || !CanSubmitEdits || !SupportsRoofPatches) return;
         var patch = new PatchRequest { operation = operation, center_x = center.x, center_z = center.y,
-            selected_ids = selectedIds, bounds = bounds, direction = direction, style = style };
+            selected_ids = selectedIds, bounds = bounds, direction = direction, style = style,
+            contour = contour, depth = depth, offset = offset, description = description, preview_png = previewPng };
         StartCoroutine(RunGenerationSafely(SubmitEditsRoutine(patch)));
     }
 
@@ -486,6 +497,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         patchUrl = r.patch_url;
         HasPendingHole = r.patch_pending;
         SupportsVolumes = r.volume_patches;
+        SupportsContourDesign = r.contour_design;
+        DesignUrl = r.design_url;
+        HoleContour = r.patch_contour;
         HoleBounds = r.patch_bounds;
         HoleDirection = r.patch_direction;
         HoleCenter = new Vector2Int(r.patch_x,r.patch_z);

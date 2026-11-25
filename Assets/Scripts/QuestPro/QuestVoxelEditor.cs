@@ -134,6 +134,20 @@ public sealed class QuestVoxelEditor : MonoBehaviour
         }
     }
 
+    public void SelectDepthColumns(int u,int v,int axis,int size,int[] lows,int[] highs)
+    {
+        if (IsBusy || owner.IsRunning) return;
+        ClearSelection();
+        foreach (var pair in cells)
+        {
+            var p=pair.Key;
+            if (IsOutside(p)) continue;
+            int index=p[v]*size+p[u];
+            if (p[axis]<lows[index] || p[axis]>highs[index]) continue;
+            foreach (var voxel in pair.Value) Select(voxel);
+        }
+    }
+
     // Grabbing a selected voxel drags the whole selection, any other voxel drags alone.
     public bool BeginDrag(GeneratedVoxel grabbed, Transform hand)
     {

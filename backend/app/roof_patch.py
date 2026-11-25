@@ -69,6 +69,21 @@ class RoofMesh:
         mask = np.zeros((64,64,64), dtype=np.int32)
         for v in removed:
             mask[v["x"],v["y"],v["z"]] = 1
+        return self._contained(mask)
+
+    def contour_faces(self, columns, direction):
+        import numpy as np
+        from .contour import axes
+        u,v,a=axes(direction)
+        mask=np.zeros((64,64,64),dtype=np.int32)
+        for x,y,lo,hi in columns:
+            key=[0]*3
+            key[u],key[v],key[a]=x,y,slice(lo,hi+1)
+            mask[tuple(key)]=1
+        return self._contained(mask)
+
+    def _contained(self, mask):
+        import numpy as np
         sums = np.pad(mask, ((1,0),)*3).cumsum(0).cumsum(1).cumsum(2)
         cells = np.floor(self.grid+.5).astype(int)[self.indices]
         lower, upper = cells.min(1), cells.max(1)+1
@@ -106,8 +121,8 @@ class RoofMesh:
             raise GenerationError("Select a box containing part of the visible mesh.")
         return mask
 
-    def cut(self, removed, destination, bounds=None):
-        faces = self.box_faces(bounds) if bounds else self.patch_faces(removed)
+    def cut(self, removed, destination, bounds=None, columns=None, direction=2):
+        faces = self.contour_faces(columns,direction) if columns else self.box_faces(bounds) if bounds else self.patch_faces(removed)
         self.face_groups(self.indices[~faces], self.material_ids[~faces])
         self.write(destination)
 

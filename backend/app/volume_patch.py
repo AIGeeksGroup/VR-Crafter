@@ -46,7 +46,7 @@ def _structure_material(name, rgb, metal, roughness):
     }
 
 
-def _cut_frame_lines(xyz, tex, source_material, exterior, bounds, axes):
+def _cut_frame_lines(xyz, tex, source_material, exterior, bounds, axes, arch=False):
     """Split triangles at the jambs and rails so the new frame has straight edges."""
     import numpy as np
 
@@ -57,32 +57,39 @@ def _cut_frame_lines(xyz, tex, source_material, exterior, bounds, axes):
         mid = (low + high) / 2
         for value in (low + 0.65, low + 1.18, mid - 0.23, mid + 0.23, high - 1.18, high - 0.65):
             if low < value < high:
-                planes.append((axis, value))
+                planes.append((np.eye(3)[axis], value))
+    if arch:
+        from .design import arch_planes
+
+        for n, k in arch_planes(bounds, axes):
+            normal = np.zeros(3)
+            normal[axes] = n
+            planes.extend((normal, k - margin) for margin in (0.65, 1.18))
     triangles, material_ids = [], []
     for face, uv, material in zip(xyz, tex, source_material):
         # Barycentric weights let us identify and preserve any original rim
         # edge. Unedited neighboring triangles do not gain a T-junction.
         vertices = np.column_stack((face, uv, np.eye(3)))
         polygons = [list(vertices)]
-        for axis, plane in planes:
-            if face[:, axis].min() >= plane or face[:, axis].max() <= plane:
+        for normal, plane in planes:
+            projected = face @ normal
+            if projected.min() >= plane or projected.max() <= plane:
                 continue
             split = []
             for polygon in polygons:
-                values = [p[axis] - plane for p in polygon]
+                values = [p[:3] @ normal - plane for p in polygon]
                 if min(values) >= -1e-9 or max(values) <= 1e-9:
                     split.append(polygon)
                     continue
                 left, right = [], []
                 for a, b in zip(polygon, polygon[1:] + polygon[:1]):
-                    da, db = a[axis] - plane, b[axis] - plane
+                    da, db = a[:3] @ normal - plane, b[:3] @ normal - plane
                     if da <= 0:
                         left.append(a)
                     if da >= 0:
                         right.append(a)
                     if da * db < 0:
                         point = (db * a - da * b) / (db - da)
-                        point[axis] = plane
                         left.append(point)
                         right.append(point)
                 split.extend(p for p in (left, right) if len(p) >= 3)
@@ -179,12 +186,26 @@ def _offset_panel(mesh, inside, bounds, direction, uv):
     return np.asarray(points), np.asarray(coords), np.asarray(mats)
 
 
-def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
+def rebuild_volume(
+    mesh,
+    bounds,
+    direction,
+    style,
+    destination,
+    candidate=None,
+    *,
+    columns=None,
+    design=None,
+    image=None,
+):
     """Emit new faces, UVs and PBR groups, pinning edges shared with the old exterior."""
     import numpy as np
     from scipy.spatial import cKDTree
 
-    inside = mesh.box_faces(bounds)
+    from . import design as designs
+    from .contour import axes as view_axes
+
+    inside = mesh.contour_faces(columns, direction) if columns else mesh.box_faces(bounds)
     attrs = mesh.primitive["attributes"]
     if set(attrs) != {"POSITION", "NORMAL", "TEXCOORD_0"}:
         raise GenerationError(
@@ -192,7 +213,7 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         )
     uv = mesh.array(attrs["TEXCOORD_0"], "VEC2", {5126: "<f4"}, 2)
     normal = mesh.array(attrs["NORMAL"], "VEC3", {5126: "<f4"}, 3)
-    if style in ("inset", "outset"):
+    if style in ("inset", "outset") and not columns:
         direction = -direction if style == "outset" else direction
         patch, new_uv, new_material = _offset_panel(mesh, inside, bounds, direction, uv)
         return _write_surface(
@@ -203,7 +224,9 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     tex = uv[old]
     axis = abs(direction) - 1
     sign = 1 if direction > 0 else -1
-    axes = [a for a in range(3) if a != axis]
+    axes = list(view_axes(direction)[:2])
+    if design:
+        style = "frame" if design["kind"] == "window" else "grille"
     axis_min, axis_max = bounds[axis] - 0.5, bounds[axis + 3] + 0.5
     exterior = np.unique(mesh.grid[mesh.indices[~inside]].reshape(-1, 3), axis=0)
     rim_tree = cKDTree(exterior)
@@ -221,11 +244,30 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     old_material = np.repeat(mesh.material_ids[inside], 3)
     if style in ("frame", "grille"):
         base, patch_uv, old_material = _cut_frame_lines(
-            xyz, tex, mesh.material_ids[inside], exterior, bounds, axes
+            xyz,
+            tex,
+            mesh.material_ids[inside],
+            exterior,
+            bounds,
+            axes,
+            bool(design and design["shape"] == "arched"),
         )
     unique, inverse = np.unique(base.reshape(-1, 3), axis=0, return_inverse=True)
     ids = inverse.reshape(-1, 3)
     rim = rim_tree.query(unique)[0]
+    if columns:
+        # Keep every deformed vertex within its actual selected depth column.
+        limits = {(u, v): (lo - 0.5, hi + 0.5) for u, v, lo, hi in columns}
+        sampled = [limits[tuple(p)] for p in np.floor(unique[:, axes] + 0.5).astype(int)]
+        axis_min, axis_max = np.array(sampled).T
+        for corners in ids:
+            uv_cells = np.floor(unique[corners][:, axes] + 0.5).astype(int)
+            lo, hi = uv_cells.min(0), uv_cells.max(0)
+            span = [limits[x, y] for x in range(lo[0], hi[0] + 1) for y in range(lo[1], hi[1] + 1)]
+            axis_min[corners] = np.maximum(axis_min[corners], max(s[0] for s in span))
+            axis_max[corners] = np.minimum(axis_max[corners], min(s[1] for s in span))
+    if style == "outset":
+        sign = -sign
     depth_room = (unique[:, axis] - axis_min) if sign > 0 else (axis_max - unique[:, axis])
     # Monotone depth limit keeps even thin selections inside the specified box.
     inset = np.minimum(np.minimum(1.0, np.maximum(0, depth_room) * 0.8), 1.75 * rim)
@@ -233,7 +275,30 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
     material = np.empty(len(base), int)
     retained = np.ones(len(base), bool)
     pane = np.zeros(len(base), bool)
-    if style == "sample":
+    projected_uv = (unique[:, axes] - (np.array(bounds[:3])[axes] - 0.5)) / (
+        np.array(bounds[3:])[axes] - np.array(bounds[:3])[axes] + 1
+    )
+    projected_uv[:, 1] = 1 - projected_uv[:, 1]
+    if style == "image_relief":
+        if image is None:
+            raise GenerationError("Generate and review an image first.")
+        values = np.asarray(image.convert("L"), dtype=float) / 255
+        pix = (projected_uv.clip(0, 1) * [image.width - 1, image.height - 1]).round().astype(int)
+        offset = sign * (values[pix[:, 1], pix[:, 0]] - 0.5) * 0.8
+        limit = np.minimum(0.4, 0.35 * rim)
+        frame_offset = pane_offset = np.clip(
+            np.clip(offset, -limit, limit),
+            (axis_min - unique[:, axis]) * 0.8,
+            (axis_max - unique[:, axis]) * 0.8,
+        )
+        inner = rim[ids].mean(1) > 0.18
+        if not inner.any():
+            raise GenerationError("Select a wider surface for a relief.")
+        material[:] = old_material
+        material[inner] = len(materials)
+        materials.append(designs.texture_material(mesh, "Prompt image relief", image, 0.05, 0.65))
+        patch_uv[inner] = projected_uv[ids[inner]]
+    elif style == "sample":
         reference = candidate.grid
         distance, near = cKDTree(reference).query(unique, k=min(8, len(reference)))
         weight = 1 / np.maximum(distance, 1e-5) ** 2
@@ -282,10 +347,15 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         mid = (np.array(bounds[:3]) + bounds[3:]) / 2
         half = (np.array(bounds[3:]) - bounds[:3] + 1) / 2
         margin = (half[axes] - np.abs(center[:, axes] - mid[axes])).min(1)
+        if design and design["shape"] == "arched":
+            for arc_normal, intercept in designs.arch_planes(bounds, axes):
+                margin = np.minimum(margin, intercept - center[:, axes] @ arc_normal)
         # Keep the input finish in the collar around the rectangular insert.
         trim = (margin > 0.65) & (rim[ids].min(1) > 0)
         bars = np.min(np.abs(center[:, axes] - mid[axes]), axis=1) < 0.23
         pane = trim & (margin > 1.18) & ~bars
+        if style in ("inset", "outset"):
+            pane[:] = True
         if not pane.any():
             raise GenerationError("Select a larger surface to fit the insert.")
         if style == "grille":
@@ -293,10 +363,28 @@ def rebuild_volume(mesh, bounds, direction, style, destination, candidate=None):
         material[:] = old_material
         if style in ("frame", "grille"):
             material[trim] = len(materials)
-            materials.append(_structure_material("Bronze frame", (0.34, 0.16, 0.055), 0.72, 0.29))
+            mat = design["material"] if design else None
+            if mat in ("oak", "walnut"):
+                materials.append(
+                    designs.texture_material(
+                        mesh, mat + " wood frame", designs.grain(mat), 0, designs.MATERIALS[mat][2]
+                    )
+                )
+                patch_uv[trim] = projected_uv[ids[trim]]
+            elif mat:
+                materials.append(_structure_material(mat + " frame", *designs.MATERIALS[mat]))
+            else:
+                materials.append(
+                    _structure_material("Bronze frame", (0.34, 0.16, 0.055), 0.72, 0.29)
+                )
             material[pane] = len(materials)
             materials.append(
-                _structure_material("Blue glazed panel", (0.14, 0.30, 0.38), 0.35, 0.16)
+                _structure_material(
+                    (design["tint"] if design else "Blue") + " glazed panel",
+                    designs.TINTS[design["tint"]] if design else (0.14, 0.30, 0.38),
+                    0.35,
+                    0.16,
+                )
             )
         frame_offset = -sign * np.minimum(0.18 * rim, inset * 0.18)
         pane_offset = -sign * inset

@@ -413,6 +413,15 @@ def test_model_error_when_no_glb(client):
     assert r["model_error"] == "No GLB was produced." and "model_url" not in r
 
 
+def test_description_preview_is_read_only(client):
+    r=post_generate(client)
+    assert r["contour_design"] and r["design_url"].endswith("/design/preview")
+    good=client.post("/design/preview",json={"text":"换成拱形胡桃木窗，配琥珀色玻璃"}).json()
+    assert good["status"]=="done" and good["spec"]["shape"]=="arched" and good["preview_png"]
+    bad=client.post("/design/preview",json={"text":"make a flying dolphin"}).json()
+    assert bad["status"]=="error" and client.app.state.store.latest_revision(r["generation_id"])==0
+
+
 @pytest.mark.parametrize("bounds,direction", [([0,0,0,64,4,4],3),([8,4,0,2,8,4],-3),
                                                ([0,0,0,3,4,4],0),([1,2,3],2)])
 def test_invalid_volume_does_not_advance_revision(client,bounds,direction):
