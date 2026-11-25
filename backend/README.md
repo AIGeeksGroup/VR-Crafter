@@ -179,6 +179,19 @@ measured:
 - `GET /model`: the legacy endpoint; downloads the first available GLB in
   `models/`.
 
+### Orthographic volume edits
+
+For orthographic 3-D editing, check `volume_patches` in the generation response.
+Supply `bounds=[xmin,ymin,zmin,xmax,ymax,zmax]` (inclusive integer cells, 0–63),
+the signed view `direction` (±1 for X, ±2 for Y, ±3 for Z), and all IDs in that
+box when deleting. A committed deletion returns `patch_bounds` and
+`patch_direction`. On regeneration choose `sample`, `frame`, `grille`, `inset`
+or `outset`. Keep uses the saved cut unchanged. The older roof request with no
+bounds is supported. The server revoxelizes new volume surfaces and retains all
+outside IDs. The candidate mode transfers local surface detail and PBR texture
+coordinates from a newly generated GLB. The other four variants run on CPU.
+See the [reproducible evaluation](../HANDOFF.zh-CN.md).
+
 ### Errors
 
 Failures of `/generate`, `/revisions` and `GET /generations/{id}` return
