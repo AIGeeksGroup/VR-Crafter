@@ -38,6 +38,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
 #if UNITY_EDITOR
         gameObject.AddComponent<QuestProInputDiagnostics>();
+        gameObject.AddComponent<RoofPatchDesktopPanel>();
 #endif
         // Local dimming is a standalone-headset feature; this scene runs through PC Link.
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN

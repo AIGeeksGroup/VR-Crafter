@@ -35,6 +35,8 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
     [Header("Input")]
     [SerializeField] private Texture2D imageToUpload;
+    [SerializeField, Min(-1), Tooltip("Use -1 for the server default, or set a seed for repeatable experiments.")]
+    private int generationSeed = -1;
     [SerializeField] private OutputMode outputMode = OutputMode.Voxels;
     [SerializeField, Min(1)] private int maxVoxels = 12000;
     [SerializeField] private bool autoRunOnPlay = false;
@@ -66,6 +68,14 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     private bool isRunning;
     private UnityWebRequest activeRequest;
     public bool IsRunning => isRunning;
+    public GameObject LoadedModel => modelRoot;
+    public bool HasAlignedModel => alignModelToVoxels && modelRoot != null && !modelLoadFailed;
+    public string GenerationUrl => generationUrl;
+    public int CurrentRevision => currentRevision;
+    public bool SupportsRoofPatches => !string.IsNullOrEmpty(patchUrl);
+    public bool HasPendingHole { get; private set; }
+    public Vector2Int HoleCenter { get; private set; }
+    private string patchUrl;
     public int GeneratedVoxelCount { get; private set; }
     public int VoxelDrawBatchCount => voxelBatch != null ? voxelBatch.ChunkCount : 0;
     public string StatusMessage { get; private set; } = "Ready. Select Get 3D Model.";
@@ -126,6 +136,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string model_space;
         public string revisions_url;
         public string generation_url;
+        public string patch_url;
+        public bool patch_pending;
+        public int patch_x, patch_z;
         public int grid_size;
         public int voxel_count;
         public VoxelData[] voxels;
@@ -148,6 +161,14 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public int base_revision;
         public int max_voxels;
         public EditedVoxel[] voxels;
+    }
+
+    [System.Serializable]
+    private class PatchRequest : RevisionRequest
+    {
+        public string operation;
+        public int center_x, center_z;
+        public int[] selected_ids;
     }
 
     [System.Serializable]
@@ -303,6 +324,8 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
             new MultipartFormDataSection("max_voxels", maxVoxels.ToString())
         };
 
+        if (generationSeed >= 0)
+            form.Add(new MultipartFormDataSection("seed", generationSeed.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         Debug.Log("[ModelGenerationServerTest] Uploading image to: " + generateUrl);
 
         StatusMessage = "Generating model. Please wait...";
@@ -323,7 +346,14 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         yield return ApplyServerResponse(ParseServerResponse(request.downloadHandler.text));
     }
 
-    private IEnumerator SubmitEditsRoutine()
+    public void SubmitRoofPatch(string operation, Vector2Int center, int[] selectedIds)
+    {
+        if (!Application.isPlaying || !CanSubmitEdits || !SupportsRoofPatches) return;
+        var patch = new PatchRequest { operation = operation, center_x = center.x, center_z = center.y, selected_ids = selectedIds };
+        StartCoroutine(RunGenerationSafely(SubmitEditsRoutine(patch)));
+    }
+
+    private IEnumerator SubmitEditsRoutine(PatchRequest patch = null)
     {
         var edited = new List<EditedVoxel>();
         int outside = 0;
@@ -332,11 +362,19 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
             if (voxel.IsOutsideGrid) { outside++; continue; }
             edited.Add(new EditedVoxel { id = voxel.id, x = voxel.x, y = voxel.y, z = voxel.z, type = voxel.voxelType, color = voxel.color });
         }
-        var body = new RevisionRequest { base_revision = currentRevision, max_voxels = maxVoxels, voxels = edited.ToArray() };
+        if (patch != null && outside > 0)
+        {
+            StatusMessage = "Submit other voxel edits before editing a roof patch.";
+            yield break;
+        }
+        RevisionRequest body = patch ?? new RevisionRequest();
+        body.base_revision = currentRevision;
+        body.max_voxels = maxVoxels;
+        body.voxels = edited.ToArray();
 
         Debug.Log($"[ModelGenerationServerTest] Submitting {edited.Count} voxels to: {revisionsUrl}");
         StatusMessage = "Submitting edits. Please wait...";
-        UnityWebRequest request = UnityWebRequest.Post(revisionsUrl, JsonUtility.ToJson(body), "application/json");
+        UnityWebRequest request = UnityWebRequest.Post(patch == null ? revisionsUrl : patchUrl, JsonUtility.ToJson(body), "application/json");
         activeRequest = request;
         request.timeout = requestTimeoutSeconds;
         float sentAt = Time.realtimeSinceStartup;
@@ -433,6 +471,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
         currentGridSize = r.grid_size > 0 ? r.grid_size : 64;
         revisionsUrl = r.revisions_url;
+        patchUrl = r.patch_url;
+        HasPendingHole = r.patch_pending;
+        HoleCenter = new Vector2Int(r.patch_x,r.patch_z);
         generationUrl = r.generation_url;
         currentRevision = r.revision;
         alignModelToVoxels = r.model_space == "trellis_unit_cube";

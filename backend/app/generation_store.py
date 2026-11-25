@@ -65,13 +65,16 @@ class GenerationStore:
         path.mkdir(exist_ok=True)
         return path
 
-    def save_revision(self, gid: str, rev: int, voxels: list[dict], parent: int | None) -> None:
+    def save_revision(self, gid: str, rev: int, voxels: list[dict], parent: int | None, patch=None) -> None:
         path = self.revision_dir(gid, rev) / "revision.json"
-        self._write_json(path, {"parent": parent, "voxels": voxels})
+        self._write_json(path, {"parent": parent, "voxels": voxels, "patch": patch})
+
+    def load_revision(self, gid: str, rev: int) -> dict:
+        path = self._dir(gid) / f"rev_{int(rev)}" / "revision.json"
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def load_voxels(self, gid: str, rev: int) -> list[dict]:
-        path = self._dir(gid) / f"rev_{int(rev)}" / "revision.json"
-        return json.loads(path.read_text(encoding="utf-8"))["voxels"]
+        return self.load_revision(gid, rev)["voxels"]
 
     def model_path(self, gid: str, rev: int) -> Path | None:
         path = self._dir(gid) / f"rev_{int(rev)}"

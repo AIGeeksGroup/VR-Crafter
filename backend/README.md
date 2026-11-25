@@ -156,6 +156,18 @@ measured:
   id that is not listed counts as deleted, and `id: -1` is a new voxel. The
   response has the same shape as a `both` response with
   `revision = base_revision + 1`, and new voxels carry their assigned ids.
+- Aligned TRELLIS responses also advertise `patch_url`. POST the current
+  `base_revision`, `max_voxels`, and complete **unmodified** `voxels` to that URL,
+  with `operation`, `center_x`, `center_z`, and `selected_ids`. For `delete`,
+  send the IDs highlighted in the 5×5 roof preview. Only triangles contained
+  within the selected voxel volume are removed. The response records a pending
+  hole with `patch_pending`, `patch_x`, `patch_z`, and `patch_count`.
+  For `regenerate` or `keep`, send the saved center and an empty ID list.
+  Regeneration uses NumPy and SciPy in the TRELLIS environment. A full candidate
+  generated with a new seed supplies local height detail; the output retains
+  the original UVs and PBR textures and pins all exterior and seam vertices.
+  Keeping a hole commits a byte-identical copy of its GLB and clears the pending
+  edit. Each successful operation advances the revision once.
 - `GET /generations/{generation_id}`: the latest committed revision, in the
   same shape as a revisions response (`response_mode` `both`). It is read-only
   and does not wait for a running generation. Unity calls it when a submit is

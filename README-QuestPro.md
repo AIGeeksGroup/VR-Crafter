@@ -4,6 +4,24 @@
 
 使用场景：`Assets/Scenes/SampleScene.unity`
 
+## 在 Editor 用鼠标抬高屋顶
+
+1. 让场景的服务地址连通 TRELLIS.2。在没有头显的情况下打开 SampleScene，进入 Play Mode，在 **Game** 视图左上角点击 **Get 3D Model**。
+2. 在屋顶俯视图上点击一个有体素的位置。亮度表示高度，洋红色表示选中。以落点为中心的 5×5 格内，每列选取距最高体素不超过两格的现有体素。点击另一处可重选，**Clear selection** 清除高亮。
+3. 点击 **Raise 1 cell**，整组选中的体素在本地上移一格。再点击 **Submit Edits** 提交。清除选区只取消选择，已经移动的体素保留当前位置。
+4. TRELLIS.2 回载完成后，面板显示最后抬高的目标格在两版网格之间的高度变化（单位为格）。它在同一目标格内用 9×9 个垂直采样点，取两版均有屋顶的位置的高度差中位数。点击 **Inspect mesh** 可在 Scene 视图中单独查看生成网格，退出隔离模式即可恢复其他对象。
+
+如需复测，在首次生成前设置场景生成组件的 **Generation Seed**。`-1` 使用服务器默认值，非负整数指定种子。
+
+### 删除屋顶片区并原位修补
+
+使用包含 `/generations/{generation_id}/patches` 接口的 TRELLIS.2 后端，获取初版模型后在俯视图选择屋顶，核对洋红色选区，再点击 **Delete patch**。这个按钮直接提交一次修订。服务端保存被删体素的 ID、位置、父版本及切口；面板用橙色边框标出保存的区域。可以用 **Inspect mesh** 单独查看有缺口的模型。
+
+- **Regenerate here** 在该处修补。后端以原图、原结构和新种子生成候选网格，再把局部高度细节拟合到切口内部。切口边界固定，区外三角面、UV 和材质沿用原模型。原先删除的体素位置会得到新 ID。
+- **Keep hole** 保留当前带缺口的 GLB，并结束这一次区块编辑。之后可以再选其他片区。过往版本的 GLB 仍可通过版本地址取回。
+
+一次修订处理一个屋顶选区。若已上移或另行编辑体素，先点 **Submit Edits** 保存那些改动，再重新选择删除范围。删除后，区块修补与普通的整模型重新生成走不同的接口。当前修补沿用原拓扑和贴图，适用于屋顶的局部表面细节。
+
 ## 使用
 
 1. 打开电脑上的 Meta Quest Link / Meta Horizon Link，用 USB Link 或 Air Link 连接 Quest Pro，并在头显中进入 Quest Link。
@@ -39,7 +57,7 @@ GLB 加载失败时，状态栏末尾追加 `GLB failed to load; see Console.`�
 - 沿用项目里的 OVRCameraRig 与图片上传接口。
 - 改为点击按钮才发起生成，并显示进度、失败提示和重试状态。
 - 每个体素都有独立碰撞体与 Trigger 拖拽组件；松开、丢失追踪或输入焦点时释放。
-- 默认体素边长 0.015 米，生成数量上限保留为 12,000。
+- SampleScene 的体素边长为 0.015 米，生成数量上限为 65,536。
 - 在此电脑的 Unity Play 模式中自动启动 `backend/app/main.py`（fixture 生成器），停止 Play 后停止由 Unity 启动的服务。如果端口已被现有服务使用，则沿用它。
 
 ## 生成服务
@@ -47,7 +65,7 @@ GLB 加载失败时，状态栏末尾追加 `GLB failed to load; see Console.`�
 后端是 `backend/app/main.py`（FastAPI），有两种生成器，由环境变量 `VRCRAFTER_GENERATOR` 选择：
 
 - `fixture`（默认）：返回固定的测试房屋体素和 `backend/models/PropertyDemoModel.glb`，**不会根据上传图片重建 3D 模型**。Unity 在 Play 时自动启动的就是它，只需要 `backend/requirements.txt`。
-- `trellis2`：在 Linux GPU 机器上运行 TRELLIS.2，同时返回 64³ 体素和对应的 GLB。**这条路径尚未在 GPU 上运行过**（权重未下载，o-voxel 和 trimesh 未安装），所有耗时、体素数和显存都没有测量过。安装与启动步骤见 [backend/README.md](backend/README.md)。
+- `trellis2`：在 Linux GPU 机器上运行 TRELLIS.2，同时返回 64³ 网格上的稀疏体素和对应的 GLB。房屋实验已验证 GPU 生成、体素修订和 Unity 回载。安装与启动步骤见 [backend/README.md](backend/README.md)。
 
 自动启动使用 `backend/.venv/Scripts/python.exe`（存在时）。准备方法：
 

@@ -689,7 +689,7 @@ MonoBehaviour:
   generateUrl: http://127.0.0.1:8000/generate
   imageToUpload: {fileID: 2800000, guid: 70caa661c39fd0045a6bd874d279a1f1, type: 3}
   outputMode: 2
-  maxVoxels: 12000
+  maxVoxels: 65536
   autoRunOnPlay: 0
   requestTimeoutSeconds: 600
   modelParent: {fileID: 0}

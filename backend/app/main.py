@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import shutil
 import threading
+from tempfile import TemporaryDirectory
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -18,6 +20,7 @@ from .generation_store import GenerationStore
 from .generators import FixtureGenerator, GenerationError, find_local_model
 from .trellis_pipeline import TrellisGenerator
 from .voxel_mapping import GRID_SIZE
+from .roof_patch import RoofMesh
 
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -92,6 +95,13 @@ class RevisionRequest(BaseModel):
     voxels: list[EditedVoxel]
 
 
+class PatchRequest(RevisionRequest):
+    operation: Literal["delete", "regenerate", "keep"]
+    center_x: int
+    center_z: int
+    selected_ids: list[int]
+
+
 def _error(message: str) -> dict:
     return {"status": "error", "error": message}
 
@@ -127,6 +137,12 @@ def _success(request: Request, mode: str, gid: str, rev: int, voxels: list[dict]
         result["model_space"] = generator.model_space
     result["revisions_url"] = f"{base}/generations/{gid}/revisions"
     result["generation_url"] = f"{base}/generations/{gid}"
+    if generator.model_space == "trellis_unit_cube":
+        result["patch_url"] = f"{base}/generations/{gid}/patches"
+        patch = store.load_revision(gid, rev).get("patch")
+        if patch:
+            result.update(patch_pending=True, patch_x=patch["center_x"], patch_z=patch["center_z"],
+                          patch_count=len(patch["removed"]))
     return result
 
 
@@ -258,6 +274,8 @@ def _revision_worker(store, generator, gid: str, body: RevisionRequest) -> tuple
         latest = _latest_revision(store, generator, gid)
         if body.base_revision != latest:
             raise GenerationError(f"Revision {body.base_revision} is stale; latest is {latest}.")
+        if store.load_revision(gid,latest).get("patch"):
+            raise GenerationError("Choose Keep hole or Regenerate here before submitting other edits.")
         voxels = _merge_edits(store, gid, latest, body)
         new_slots = [v for v in voxels if v["id"] < 0]
         for slot, new_id in zip(new_slots, store.allocate_ids(gid, len(new_slots))):
@@ -283,10 +301,85 @@ async def create_revision(generation_id: str, body: RevisionRequest, request: Re
         return _failure(exc)
 
 
-# Read-only and without _gpu_lock: a revision counts only once its revision.json is written,
-# which save_revision does last and atomically, so this never sees a half-written revision.
+def _roof_selection(voxels, x, z):
+    tops = {}
+    for v in voxels:
+        col = v["x"], v["z"]
+        if abs(col[0]-x) <= 2 and abs(col[1]-z) <= 2:
+            tops[col] = max(tops.get(col, -1), v["y"])
+    if (x,z) not in tops:
+        raise GenerationError("Pick an occupied roof column.")
+    return [v for v in voxels if (v["x"],v["z"]) in tops and
+            v["y"] >= tops[(v["x"],v["z"])]-2]
+
+
+def _patch_worker(store, generator, gid, body):
+    with _gpu_lock:
+        latest = _latest_revision(store, generator, gid)
+        if latest != body.base_revision:
+            raise GenerationError(f"Revision {body.base_revision} is stale; latest is {latest}.")
+        if generator.model_space != "trellis_unit_cube":
+            raise GenerationError("Roof patches require an aligned TRELLIS model.")
+        state = store.load_revision(gid, latest)
+        voxels = state["voxels"]
+        supplied = {v.id: v.model_dump() for v in body.voxels}
+        if len(supplied) != len(body.voxels) or supplied != {v["id"]:v for v in voxels}:
+            raise GenerationError("Submit your other voxel edits first.")
+        rev = latest+1
+        out = store.revision_dir(gid, rev) / "model.glb"
+        patch = state.get("patch")
+        if body.operation == "delete":
+            removed = _roof_selection(voxels, body.center_x, body.center_z)
+            ids = {v["id"] for v in removed}
+            if ids != set(body.selected_ids) or len(ids) != len(body.selected_ids):
+                raise GenerationError("Roof preview differs from this revision. Select the patch again.")
+            if len(ids) == len(voxels):
+                raise GenerationError("Cannot remove the entire model.")
+            if patch:
+                raise GenerationError("Choose Keep hole or Regenerate here before deleting another patch.")
+            patch = dict(center_x=body.center_x,center_z=body.center_z,removed=removed,source_revision=latest)
+            RoofMesh(store.model_path(gid,latest)).cut(removed,out)
+            voxels = [v for v in voxels if v["id"] not in ids]
+        elif body.operation == "keep":
+            if not patch:
+                raise GenerationError("This revision has no saved hole.")
+            shutil.copyfile(store.model_path(gid,latest),out)
+            patch = None
+        else:
+            if not patch:
+                raise GenerationError("This revision has no saved hole.")
+            removed = patch["removed"]
+            if len(voxels)+len(removed) > body.max_voxels:
+                raise GenerationError("Raise Max Voxels before regenerating this patch.")
+            # Restore the local sparse scaffold with fresh IDs. TRELLIS proposes
+            # detail using the reference image and the full structure as context.
+            coords = [(v["x"],v["y"],v["z"]) for v in voxels+removed]
+            candidate_seed = (int(store.meta(gid)["seed"])+rev) % 2147483647
+            with TemporaryDirectory(dir=out.parent) as scratch:
+                candidate = Path(scratch)/"candidate.glb"
+                generator.mesh(store.image_path(gid),candidate_seed,coords,candidate)
+                mesh = RoofMesh(store.model_path(gid,patch["source_revision"]))
+                mesh.refill(removed,candidate,out)
+            fresh = store.allocate_ids(gid,len(removed))
+            voxels = voxels + [dict(v,id=i) for v,i in zip(removed,fresh)]
+            patch = None
+        store.save_revision(gid,rev,voxels,latest,patch)
+        return rev,voxels
+
+
+@app.post("/generations/{generation_id}/patches")
+async def edit_patch(generation_id: str, body: PatchRequest, request: Request):
+    try:
+        rev,voxels = await run_in_threadpool(_patch_worker,request.app.state.store,
+                                            request.app.state.generator,generation_id,body)
+        return _success(request,"both",generation_id,rev,voxels)
+    except Exception as exc:
+        return _failure(exc)
+
+
 @app.get("/generations/{generation_id}")
 def get_generation(generation_id: str, request: Request) -> dict:
+    # save_revision publishes revision.json last; reads only see committed versions.
     store: GenerationStore = request.app.state.store
     try:
         rev = _latest_revision(store, request.app.state.generator, generation_id)

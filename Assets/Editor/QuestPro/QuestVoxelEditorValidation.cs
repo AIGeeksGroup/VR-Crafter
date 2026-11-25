@@ -41,6 +41,21 @@ public static class QuestVoxelEditorValidation
                 IsTrail(new Vector3Int(3, 9, 2), QuestVoxelEditor.TrailSteps(new Vector3Int(3, 9, 2), new Vector3Int(8, 6, -5)), new Vector3Int(8, 6, -5)),
                 "TrailSteps shape", results);
 
+            Build((0, 4, 0, "#FFFFFF"), (0, 5, 0, "#FFFFFF"), (0, 7, 0, "#FFFFFF"),
+                (2, 60, 2, "#FFFFFF"), (3, 8, 0, "#FFFFFF"));
+            editor.SelectRoofPatch(0, 0);
+            Check(editor.SelectionCount == 3 && At(0, 7, 0).IsSelected && At(0, 5, 0).IsSelected &&
+                At(2, 60, 2).IsSelected && !At(0, 4, 0).IsSelected && !At(3, 8, 0).IsSelected,
+                "Roof patch clips at the grid edge and uses each column's top three layers", results);
+            Check(editor.RaiseSelection() && At(0, 6, 0) != null && At(0, 8, 0) != null && At(2, 61, 2) != null &&
+                At(0, 4, 0) != null && At(3, 8, 0) != null, "Roof patch raises only selected voxels", results);
+            editor.SelectRoofPatch(1, 1);
+            Check(editor.SelectionCount == 0, "Clicking an empty column clears the roof preview", results);
+            Build((1, 3, 1, "#FFFFFF"), (2, 63, 2, "#FFFFFF"));
+            editor.SelectRoofPatch(1, 1);
+            Check(!editor.RaiseSelection() && At(1, 3, 1) != null && At(2, 63, 2) != null,
+                "A roof patch that reaches the ceiling stays entirely in place", results);
+
             QuestVoxelEditor.Mode = QuestVoxelEditMode.Fill;
             Build((10, 5, 10, "#FF0000"), (10, 6, 10, "#00FF00"), (20, 5, 10, "#0000FF"), (5, 20, 5, "#FFFF00"));
             var first = editor;

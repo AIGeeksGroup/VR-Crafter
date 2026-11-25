@@ -342,6 +342,71 @@ def test_revision_reuses_seed(client):
     assert fake.mesh_seeds == [7, 7]
 
 
+@pytest.mark.parametrize("finish", ["keep", "regenerate"])
+@pytest.mark.fake(coords=[(0,0,0),(10,10,10),(63,63,63)])
+def test_roof_patch_transaction(client, monkeypatch, finish):
+    # Dense roof in the center cell, with an exterior rim that must stay pinned.
+    import json
+    import struct
+    import numpy as np
+    from app.roof_patch import RoofMesh
+
+    def write_mesh(image, seed, coords, output):
+        grid = np.array([(x, 10 + (seed-42)*.05, z)
+                         for z in np.linspace(9,11,11) for x in np.linspace(9,11,11)])
+        pos = ((grid-31.5)/[-64,64,64]).astype("<f4")
+        faces = []
+        for z in range(10):
+            for x in range(10):
+                i = z*11+x
+                faces.extend([i,i+1,i+11,i+1,i+12,i+11])
+        indices = np.array(faces,dtype="<u4")
+        binary = pos.tobytes()+indices.tobytes()
+        doc = dict(asset={"version":"2.0"}, nodes=[{"mesh":0}], meshes=[{"primitives":[
+            {"indices":1,"attributes":{"POSITION":0}}]}], buffers=[{"byteLength":len(binary)}],
+            bufferViews=[{"buffer":0,"byteLength":pos.nbytes},
+                         {"buffer":0,"byteOffset":pos.nbytes,"byteLength":indices.nbytes}],
+            accessors=[dict(bufferView=0,componentType=5126,type="VEC3",count=len(pos)),
+                       dict(bufferView=1,componentType=5125,type="SCALAR",count=len(indices))])
+        header = json.dumps(doc).encode()
+        header += b" "*(-len(header)%4)
+        output.write_bytes(struct.pack("<4sIIII",b"glTF",2,28+len(header)+len(binary),len(header),0x4E4F534A)
+                           +header+struct.pack("<II",len(binary),0x004E4942)+binary)
+
+    monkeypatch.setattr(fake,"mesh",write_mesh)
+    start = post_generate(client)
+    url = urlparse(start["patch_url"]).path
+    def edit(revision, op, selected, voxels=None):
+        return client.post(url,json=dict(operation=op,base_revision=revision["revision"],max_voxels=100,
+            center_x=10,center_z=10,selected_ids=selected,voxels=revision["voxels"] if voxels is None else voxels)).json()
+
+    assert edit(start,"delete",[0])["status"] == "error"
+    assert edit(start,"delete",[1],start["voxels"][1:])["status"] == "error"
+    cut = edit(start,"delete",[1])
+    assert cut["revision"]==1 and cut["patch_pending"] and cut["patch_count"]==1
+    assert [v["id"] for v in cut["voxels"]]==[0,2]
+    assert edit(start,"delete",[1])["status"]=="error"
+    assert post_revision(client,cut,cut["voxels"])["status"]=="error"
+    store = client.app.state.store
+    def model(rev): return store.model_path(start["generation_id"],rev)
+    if finish=="regenerate":
+        with monkeypatch.context() as m:
+            def fail(*args): raise RuntimeError("candidate failure")
+            m.setattr(fake,"mesh",fail)
+            assert edit(cut,finish,[])["status"]=="error"
+            assert store.latest_revision(start["generation_id"])==1
+    final = edit(cut,finish,[])
+    assert final["revision"]==2 and not final.get("patch_pending")
+    if finish=="keep":
+        assert final["voxels"]==cut["voxels"] and model(1).read_bytes()==model(2).read_bytes()
+    else:
+        assert [v["id"] for v in final["voxels"]]==[0,2,3]
+        a,b,c=map(RoofMesh,[model(0),model(1),model(2)])
+        assert len(b.indices)<len(a.indices) and np.array_equal(a.indices,c.indices)
+        assert np.array_equal(a.position[b.indices],c.position[b.indices])
+        assert not np.array_equal(a.position,c.position)
+
+
 def test_model_error_when_no_glb(client):
     fake.skip_glb = True
     r = post_generate(client)

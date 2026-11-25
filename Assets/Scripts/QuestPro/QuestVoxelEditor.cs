@@ -37,6 +37,7 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     private bool hasAirCell;
     private Vector3Int lastAirCell;
     public int SelectionCount => selection.Count;
+    public int DisplayVersion { get; private set; }
     public bool IsBusy => busyHand != null;
 
     public void Initialize(ModelGenerationServerTest_Voxel generator)
@@ -62,13 +63,63 @@ public sealed class QuestVoxelEditor : MonoBehaviour
 
     public void Select(GeneratedVoxel voxel)
     {
-        if (Owns(voxel) && selection.Add(voxel)) voxel.SetSelected(true);
+        if (Owns(voxel) && selection.Add(voxel))
+        {
+            voxel.SetSelected(true);
+            DisplayVersion++;
+        }
     }
 
     public void ClearSelection()
     {
+        if (selection.Count == 0) return;
         foreach (GeneratedVoxel voxel in selection) if (voxel != null) voxel.SetSelected(false);
         selection.Clear();
+        DisplayVersion++;
+    }
+
+    public void SelectRoofPatch(int x, int z)
+    {
+        if (IsBusy || owner.IsRunning) return;
+        ClearSelection();
+        int Top(int cx, int cz)
+        {
+            for (int y = owner.GridSize - 1; y >= 0; y--)
+                if (IsOccupied(new Vector3Int(cx, y, cz))) return y;
+            return -1;
+        }
+        if (Top(x, z) < 0) return;
+        for (int cx = Mathf.Max(0, x - 2); cx <= Mathf.Min(owner.GridSize - 1, x + 2); cx++)
+        for (int cz = Mathf.Max(0, z - 2); cz <= Mathf.Min(owner.GridSize - 1, z + 2); cz++)
+        {
+            int top = Top(cx, cz);
+            for (int y = top; y >= Mathf.Max(0, top - 2); y--)
+                if (cells.TryGetValue(new Vector3Int(cx, y, cz), out var here))
+                    foreach (var voxel in here) Select(voxel);
+        }
+    }
+
+    public bool RaiseSelection()
+    {
+        if (IsBusy || owner.IsRunning || selection.Count == 0) return false;
+        foreach (var voxel in selection)
+        {
+            if (!Owns(voxel)) return false;
+            var target = voxel.Cell + Vector3Int.up;
+            if (IsOutside(target) || (IsOccupied(target) && cells[target].Exists(v => !selection.Contains(v))))
+            {
+                owner.ReportStatus("Cannot raise this selection: a target cell is blocked or outside the grid.");
+                return false;
+            }
+        }
+        foreach (var voxel in selection) Vacate(voxel);
+        foreach (var voxel in selection)
+        {
+            owner.MoveVoxelToCell(voxel, voxel.Cell + Vector3Int.up);
+            Occupy(voxel);
+        }
+        owner.ReportStatus($"Raised {selection.Count} voxels by one cell. Submit Edits to regenerate.");
+        return true;
     }
 
     // Grabbing a selected voxel drags the whole selection, any other voxel drags alone.
@@ -283,12 +334,14 @@ public sealed class QuestVoxelEditor : MonoBehaviour
 
     private void Occupy(GeneratedVoxel voxel)
     {
+        DisplayVersion++;
         if (!cells.TryGetValue(voxel.Cell, out List<GeneratedVoxel> here)) cells[voxel.Cell] = here = new List<GeneratedVoxel>(1);
         here.Add(voxel);
     }
 
     private void Vacate(GeneratedVoxel voxel)
     {
+        DisplayVersion++;
         if (cells.TryGetValue(voxel.Cell, out List<GeneratedVoxel> here) && here.Remove(voxel) && here.Count == 0) cells.Remove(voxel.Cell);
     }
 
