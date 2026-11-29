@@ -1,0 +1,50 @@
+{
+  "args": {
+    "input_glb": "<data>/rev0.glb",
+    "render_dir": "<cache>/render_cache",
+    "out_dir": "<outputs>/run_seed123",
+    "src_image": "<images>/2d_render.png",
+    "edit_image": "<images>/2d_edit_seed123.png",
+    "mask_image": "<images>/2d_mask.png",
+    "box_min": [
+      6,
+      10,
+      37
+    ],
+    "box_max": [
+      57,
+      55,
+      60
+    ],
+    "cfg": [
+      5.0,
+      6.0,
+      0.0,
+      3.0
+    ],
+    "skip_step": 0,
+    "re_init": false,
+    "seed": 42,
+    "clean_floating": true
+  },
+  "voxel_counts": {
+    "source": 15855,
+    "deleted": 3799,
+    "preserved": 12056,
+    "floating_removed": 0,
+    "output": 17517
+  },
+  "cache_reused": {
+    "render": true,
+    "features": true
+  },
+  "elapsed_seconds": 407.505,
+  "stage_seconds": {
+    "conditioning": 0.481,
+    "render": 0.0,
+    "features": 0.0,
+    "voxel_mask": 0.258,
+    "load_model": 87.65,
+    "edit_and_export": 301.132
+  }
+}

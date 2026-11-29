@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+python-multipart
+numpy
+scipy
+pillow
+trimesh
+filelock

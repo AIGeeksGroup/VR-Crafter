@@ -1,0 +1,53 @@
+{
+  "model": "Sm0kyWu/Amodal3R",
+  "cases": [
+    {
+      "case": "bottle-neck",
+      "sparse_voxel_count": 18527,
+      "inference_seconds": 25.87286160700023,
+      "occluded_fraction": 0.25720584511343153,
+      "raw_vertex_count": 342714,
+      "raw_face_count": 685444,
+      "textured_face_count": 54834,
+      "seed": 42,
+      "ss_steps": 25,
+      "slat_steps": 25,
+      "ss_cfg": 7.5,
+      "slat_cfg": 3.0,
+      "simplify": 0.92,
+      "texture_size": 1024
+    },
+    {
+      "case": "backpack-side",
+      "sparse_voxel_count": 19119,
+      "inference_seconds": 23.77905685082078,
+      "occluded_fraction": 0.25627919152395257,
+      "raw_vertex_count": 411276,
+      "raw_face_count": 822716,
+      "textured_face_count": 65816,
+      "seed": 42,
+      "ss_steps": 25,
+      "slat_steps": 25,
+      "ss_cfg": 7.5,
+      "slat_cfg": 3.0,
+      "simplify": 0.92,
+      "texture_size": 1024
+    },
+    {
+      "case": "house-entrance",
+      "sparse_voxel_count": 24316,
+      "inference_seconds": 25.61843080073595,
+      "occluded_fraction": 0.2562741397858944,
+      "raw_vertex_count": 472724,
+      "raw_face_count": 945516,
+      "textured_face_count": 75640,
+      "seed": 42,
+      "ss_steps": 25,
+      "slat_steps": 25,
+      "ss_cfg": 7.5,
+      "slat_cfg": 3.0,
+      "simplify": 0.92,
+      "texture_size": 1024
+    }
+  ]
+}
