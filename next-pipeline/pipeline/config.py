@@ -4,6 +4,8 @@ import math
 import os
 from pathlib import Path
 
+SDXL_MODEL = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+
 
 def _path(name):
     value = os.environ.get(name)
@@ -35,6 +37,7 @@ class PipelineConfig:
     torch_home: Path | None
     u2net_home: Path | None
     work_dir: Path
+    sdxl_inpaint_model: str = SDXL_MODEL
 
     @classmethod
     def from_env(cls):
@@ -42,6 +45,7 @@ class PipelineConfig:
         if not math.isfinite(threshold) or threshold <= 0:
             raise ValueError("ARTDECO_DENSITY_THRESHOLD must be finite and positive.")
         return cls(
+            sdxl_inpaint_model=_model("SDXL_INPAINT_MODEL", SDXL_MODEL),
             amodal3r_root=_path("AMODAL3R_ROOT"),
             amodal3r_python=_path("AMODAL3R_PYTHON"),
             amodal3r_model=_model("AMODAL3R_MODEL", "Sm0kyWu/Amodal3R"),
@@ -63,6 +67,8 @@ class PipelineConfig:
 
     def status_dict(self):
         return {
+            "blender_configured": bool(self.voxhammer_blender),
+            "preview2d_configured": bool(self.voxhammer_python and self.voxhammer_blender and self.sdxl_inpaint_model),
             "amodal3r": bool(self.amodal3r_root and self.amodal3r_python),
             "voxhammer": bool(self.voxhammer_root and self.voxhammer_python),
             "artdeco": bool(self.artdeco_checkpoint),

@@ -13,7 +13,7 @@ import pytest
 import torch
 import trimesh
 
-from pipeline import server, worker
+from pipeline import server, voxel_edit, worker
 from pipeline.artdeco import ArtDecoRefiner
 from pipeline.config import PipelineConfig
 from pipeline.voxel_mapping import bounds_to_region, build_voxel_payload, trellis_to_unity, unity_to_trellis
@@ -73,6 +73,23 @@ def test_triplet_matching():
     proxy = worker.TripletTorch()
     assert proxy.isin(source, target).all(1).tolist() == [False, True, True, False]
     assert not proxy.isin(source, target[:0]).any()
+
+
+def test_region_ss_mask():
+    region = {(59, 9, 23), (60, 9, 23)}
+    cross = torch.tensor([0, 1])
+    voxel, latent, self_kv, returned_cross = worker._region_ss_mask(region, "cpu", cross)
+    assert returned_cross is cross
+    assert voxel.shape == (1, 1, 64, 64, 64)
+    expected_voxel = torch.zeros_like(voxel)
+    expected_voxel[0, 0, 59:61, 9, 23] = 1
+    assert torch.equal(voxel, expected_voxel)
+    assert latent.shape == (1, 8, 16, 16, 16)
+    expected_blocks = torch.zeros(16, 16, 16)
+    expected_blocks[14:16, 2, 5] = 1
+    assert torch.equal(latent, expected_blocks.expand_as(latent))
+    assert self_kv.shape == (1, 16, 4096, 64)
+    assert torch.equal(self_kv, expected_blocks.reshape(1, 1, 4096, 1).expand_as(self_kv))
 
 
 def test_island_boundaries():
@@ -146,18 +163,32 @@ def module(monkeypatch, name, **attrs):
     return mod
 
 
-@pytest.mark.parametrize("mode", ["image", "text", "override"])
+@pytest.mark.parametrize("mode", ["image", "text", "override", "arbitrary", "soft_preview"])
 def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
     monkeypatch.setenv("VOXHAMMER_ROOT", str(tmp_path))
     parent = tmp_path / "parent.glb"
     parent.write_bytes(b"source")
     grid = torch.zeros((1, 1, 64, 64, 64))
     grid[0, 0, 0:6, 0:6, 0:6] = 1
-    ed = SimpleNamespace(torch=torch, ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
+    cross = torch.tensor([1])
+    orig_mask = Mock(return_value=(torch.ones_like(grid), None, None, cross))
+    ed = SimpleNamespace(torch=torch, ply_to_ss_mask=orig_mask,
+                         ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
                          sample_sparse_structure_denoise=lambda: grid.clone())
     module(monkeypatch, "voxhammer", edit_pipeline=ed)
     module(monkeypatch, "utils3d", io=SimpleNamespace(write_ply=Mock()))
     pipe = Mock()
+    encoder = torch.nn.Identity()
+    pipe.models = {"sparse_structure_encoder": encoder}
+    if mode == "soft_preview":
+        def denoise(voxel_src):
+            guided = encoder(voxel_src)
+            assert guided[0, 0, 2, 2, 2] == 0
+            assert guided[0, 0, 7, 6, 5] == 1
+            assert guided[0, 0, 0, 0, 0] == 1
+            assert voxel_src[0, 0, 2, 2, 2] == 1 and voxel_src[0, 0, 7, 6, 5] == 0
+            return voxel_src.clone()
+        ed.sample_sparse_structure_denoise = denoise
     factories = [Mock(), Mock()]
     for factory in factories:
         factory.from_pretrained.return_value = pipe
@@ -166,19 +197,45 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
 
     def edit(pipeline, render_dir, raw, conditioning, **options):
         assert pipeline is pipe and isinstance(ed.torch, worker.TripletTorch)
+        preserved = torch.tensor([[0, 0, 0]])
+        pre_mask = torch.tensor([1])
+        voxel, _, _, returned_cross = ed.ply_to_ss_mask(preserved, pre_mask)
+        orig_mask.assert_called_once_with(preserved, pre_mask)
+        assert returned_cross is cross
+        assert voxel[0, 0, 2, 2, 2] == 1
+        assert voxel[0, 0, 0, 0, 0] == voxel[0, 0, 61, 2, 2] == 0
         assert options["is_text"] == (mode == "text")
         assert options["cfg"] == [5., 6., 0., 3.]
         if mode != "text":
             assert (Path(conditioning) / "2d_edit.png").exists()
         else:
             assert options["target_prompt"] == "new"
-        edited = ed.sample_sparse_structure_denoise()
-        assert edited[0, 0, 2, 2, 2].item() == (mode == "image")
+        if mode == "soft_preview":
+            assert options["skip_step"] == 4 and options["re_init"]
+            assert Image.open(Path(conditioning) / "2d_edit.png").getpixel((0, 0)) == (0, 0, 255)
+            edited = ed.sample_sparse_structure_denoise(grid)
+            assert encoder(grid) is grid
+        else:
+            assert not options["re_init"] and options["skip_step"] == 0
+            edited = ed.sample_sparse_structure_denoise()
+        assert edited[0, 0, 2, 2, 2].item() == (mode not in ("text", "override"))
         assert edited[0, 0, 1, 1, 1] == 1  # Interior cell outside the edit box.
         trimesh.creation.box().export(raw)
 
     module(monkeypatch, "inference", run_3d_editing=edit, run_3d_rendering=render, run_feature_extraction=features)
     request = dict(bounds=[61, 2, 61]*2, parent_glb=parent, **images)
+    if mode == "arbitrary":
+        del request["bounds"]
+        request["edit_voxels"] = trellis_to_unity([(2, 2, 2), (3, 2, 2), (2, 2, 3)])
+    if mode == "soft_preview":
+        for key, filename in worker._IMAGE_FILES.items():
+            Image.open(images[key]).save(tmp_path / filename)
+        Image.new("RGB", (4, 3), "blue").save(tmp_path / "2d_edit_seed123.png")
+        meta = dict(region_trellis=[[2, 2, 2], [7, 6, 5]], add_trellis=[[7, 6, 5]],
+                    candidates=[dict(seed=42), dict(seed=123)])
+        (tmp_path / "preview_meta.json").write_text(json.dumps(meta))
+        request = dict(preview_dir=tmp_path, candidate_index=1, parent_glb=parent,
+                       voxel_guidance_mode="2d_plus_soft_init")
     refiner = Mock()
     refiner.return_value.refine.side_effect = lambda coords: coords
     monkeypatch.setattr(worker, "ArtDecoRefiner", refiner)
@@ -189,13 +246,17 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
         request.update(mode="text", source_prompt="old", target_prompt="new")
     folder = tmp_path / "job"
     coords = worker.run_job("voxhammer", request, folder)
-    assert len(coords) == 216 - int(mode != "image")
+    assert len(coords) == 216 - int(mode in ("text", "override"))
+    if mode == "arbitrary":
+        points = sys.modules["utils3d"].io.write_ply.call_args.args[1]
+        np.testing.assert_allclose(points, (np.array([(2, 2, 2), (2, 2, 3), (3, 2, 2)]) + 0.5) / 64 - 0.5)
     assert len(json.loads((folder / "coords.json").read_text())) == len(coords)
     assert (folder / "model.glb").read_bytes()[:4] == b"glTF"
     factories[mode == "text"].from_pretrained.assert_called_once_with(
         config.voxhammer_text_model if mode == "text" else config.voxhammer_image_model)
     assert refiner.called == (mode == "override")
     assert ed.torch is torch
+    assert ed.ply_to_ss_mask is orig_mask
 
 
 def test_amodal(config, images, tmp_path, monkeypatch):

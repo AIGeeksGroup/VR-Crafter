@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Annotated, Literal
@@ -15,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from .config import PipelineConfig
+from .voxel_edit import NEGATIVE_PROMPT
 from .voxel_mapping import GRID_SIZE
 
 app = FastAPI(title="VR-Crafter Next Pipeline")
@@ -22,11 +24,52 @@ logger = logging.getLogger(__name__)
 Coordinate = Annotated[int, Field(strict=True, ge=0, lt=GRID_SIZE)]
 
 
-class EditRequest(BaseModel):
+Cell = tuple[Coordinate, Coordinate, Coordinate]
+
+
+class SelectionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    mode: Literal["image", "text"] = "image"
     parent_glb: Path
-    bounds: Annotated[list[Coordinate], Field(min_length=6, max_length=6)]
+    bounds: Annotated[list[Coordinate], Field(min_length=6, max_length=6)] | None = None
+    edit_voxels: list[Cell] | None = None
+    add_voxels: list[Cell] | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.bounds and any(low > high for low, high in zip(self.bounds[:3], self.bounds[3:])):
+            raise ValueError("Minimum bounds must not exceed maximum bounds.")
+        if not (self.bounds or self.edit_voxels or self.add_voxels or getattr(self, "preview_id", None)):
+            raise ValueError("Supply an edit region or preview.")
+        return self
+
+
+class PreviewRequest(SelectionRequest):
+    prompt: Annotated[str, Field(min_length=1)]
+    negative_prompt: str = NEGATIVE_PROMPT
+    seeds: Annotated[list[int], Field(min_length=1)] = [42, 123, 777]
+    guide_strength: Annotated[FiniteFloat, Field(gt=0, le=1)] | None = None
+    guidance_scale: FiniteFloat = 8.5
+    steps: Annotated[int, Field(gt=0)] = 35
+    camera_azimuth: FiniteFloat | None = None
+    camera_elevation: FiniteFloat | None = None
+    dilate_mask: Annotated[int, Field(ge=0)] = 1
+
+    @model_validator(mode="after")
+    def validate_candidates(self):
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ValueError("Candidate seeds must be distinct.")
+        strength = self.guide_strength or (0.82 if self.add_voxels else 0.95)
+        if int(self.steps * strength) < 1:
+            raise ValueError("Increase steps or strength to enable at least one denoising step.")
+        return self
+
+
+class EditRequest(SelectionRequest):
+    mode: Literal["image", "text"] = "image"
+    preview_id: UUID | None = None
+    candidate_index: Annotated[int, Field(ge=0)] = 0
+    voxel_guidance_mode: Literal["2d_only", "2d_plus_soft_init"] = "2d_only"
+    skip_step: Annotated[int, Field(ge=0, lt=25)] = 0
     src_image: Path | None = None
     edit_image: Path | None = None
     mask_image: Path | None = None
@@ -38,9 +81,7 @@ class EditRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_edit(self):
-        if any(low > high for low, high in zip(self.bounds[:3], self.bounds[3:])):
-            raise ValueError("Minimum bounds must not exceed maximum bounds.")
-        if self.mode == "image" and not all((self.src_image, self.edit_image, self.mask_image)):
+        if self.mode == "image" and not self.preview_id and not all((self.src_image, self.edit_image, self.mask_image)):
             raise ValueError("Image mode requires src_image, edit_image and mask_image.")
         if self.mode == "text" and not (self.source_prompt and self.target_prompt):
             raise ValueError("Text mode requires source_prompt and target_prompt.")
@@ -73,11 +114,28 @@ def _new_job(config):
 
 
 def _dispatch(kind, body, config, folder):
-    python = getattr(config, kind + "_python")
-    root = getattr(config, kind + "_root")
-    if not python or not python.is_file() or not root or not root.is_dir():
-        raise HTTPException(503, f"Configure {kind.upper()}_PYTHON and {kind.upper()}_ROOT.")
+    runtime = "voxhammer" if kind == "preview2d" else kind
+    python = getattr(config, runtime + "_python")
+    root = getattr(config, runtime + "_root")
+    if not python or not python.is_file():
+        raise HTTPException(503, f"Configure {runtime.upper()}_PYTHON.")
+    if kind == "preview2d":
+        if not config.voxhammer_blender or not config.voxhammer_blender.is_file():
+            raise HTTPException(503, "Configure VOXHAMMER_BLENDER.")
+    elif not root or not root.is_dir():
+        raise HTTPException(503, f"Configure {runtime.upper()}_ROOT.")
     data = body.model_dump(exclude_none=True)
+    if data.get("preview_id"):
+        preview = config.work_dir / str(data.pop("preview_id"))
+        meta = _job_file(config.work_dir, preview, "preview_meta.json")
+        summary = json.loads(meta.read_bytes())
+        if data["candidate_index"] >= len(summary["candidates"]):
+            raise HTTPException(422, "candidate_index outside preview candidates.")
+        if summary.get("parent_glb") and Path(summary["parent_glb"]).resolve() != body.parent_glb.resolve():
+            raise HTTPException(422, "Preview belongs to a different parent GLB.")
+        data["preview_dir"] = str(preview)
+    if isinstance(body, EditRequest) and "skip_step" not in body.model_fields_set:
+        data.pop("skip_step")
     for key, value in data.items():
         if isinstance(value, Path):
             if not value.is_file():
@@ -87,7 +145,7 @@ def _dispatch(kind, body, config, folder):
     request_file.write_text(json.dumps(data), encoding="utf-8")
     env = os.environ.copy()
     env.update(AMODAL3R_MODEL=config.amodal3r_model, VOXHAMMER_MODEL=config.voxhammer_text_model,
-               VOXHAMMER_IMAGE_MODEL=config.voxhammer_image_model)
+               VOXHAMMER_IMAGE_MODEL=config.voxhammer_image_model, SDXL_INPAINT_MODEL=config.sdxl_inpaint_model)
     # Preserve the service's interpretation of relative paths across subprocess cwd changes.
     for key, value in vars(config).items():
         if isinstance(value, Path):
@@ -97,6 +155,14 @@ def _dispatch(kind, body, config, folder):
             subprocess.run([str(python), "-m", "pipeline.worker", kind, str(request_file)],
                            cwd=Path(__file__).resolve().parents[1], env=env, stdout=log,
                            stderr=subprocess.STDOUT, check=True)
+        if kind == "preview2d":
+            meta = json.loads((folder / "preview_meta.json").read_bytes())
+            prefix = f"/jobs/{folder.name}/files/"
+            result = {key + "_url": prefix + meta[key] if meta.get(key) else None
+                      for key in ("render", "mask", "mask_overlay", "guide", "grid")}
+            return dict(preview_id=folder.name, camera=meta["camera"], **result,
+                        candidates=[dict(candidate, url=prefix + candidate["filename"])
+                                    for candidate in meta["candidates"]])
         coords = json.loads((folder / "coords.json").read_bytes())
         if not (folder / "model.glb").stat().st_size or not isinstance(coords, list) or not coords:
             raise ValueError("Incomplete worker output")
@@ -111,6 +177,27 @@ def _dispatch(kind, body, config, folder):
 def edit(body: EditRequest):
     config = PipelineConfig.from_env()
     return _dispatch("voxhammer", body, config, _new_job(config))
+
+
+@app.post("/voxhammer/preview")
+def preview(body: PreviewRequest):
+    config = PipelineConfig.from_env()
+    return _dispatch("preview2d", body, config, _new_job(config))
+
+
+def _job_file(root, folder, filename):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.(?:png|json)", filename):
+        raise HTTPException(404, "Unknown job file.")
+    path = folder / filename
+    if folder.resolve().parent != root.resolve() or path.resolve().parent != folder.resolve() or not path.is_file():
+        raise HTTPException(404, "Unknown job file.")
+    return path
+
+
+@app.get("/jobs/{job_id}/files/{filename}")
+def job_file(job_id: UUID, filename: str):
+    root = PipelineConfig.from_env().work_dir
+    return FileResponse(_job_file(root, root / str(job_id), filename))
 
 
 def _save_upload(upload, path):

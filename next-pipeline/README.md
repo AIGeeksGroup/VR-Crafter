@@ -56,11 +56,43 @@ The text baseline used a different 3D edit box and included ART-DECO. Seed 777 b
 
 The ablation reused the seed-777 image and original 2D mask with the adjusted box above. Small gaps appeared near the gable and side eaves. Reproject the mask and regenerate the target image whenever the edit box or camera changes. [Ablation commands](benchmarks/voxhammer_img/#co-registration-ablation)
 
+### 3. Voxel-Based Edit v2: Adaptive Projection, Voxel-Shape Guidance & Strict Region Mask / 体素形状引导编辑与严选区掩码
+
+自适应相机（`pipeline/voxel_edit.py` 与 `pipeline/blender_projection.py`）为顶面或任意侧面选区自动选取无遮挡的朝向，由无界面 Blender 生成配准的 `2d_render.png`、`2d_mask.png`、`2d_mask_overlay.png` 和可选的 `2d_voxel_guide.png`。
+
+The adaptive camera (`pipeline/voxel_edit.py` and `pipeline/blender_projection.py`) automatically chooses an unobstructed azimuth and elevation facing the top or arbitrary side selection. Headless Blender renders co-registered `2d_render.png`, `2d_mask.png`, `2d_mask_overlay.png`, and optional `2d_voxel_guide.png`.
+
+编辑支持 64³ 网格中的 `bounds`、任意非矩形 `edit_voxels` 和用户塑形的 `add_voxels`。系统将 `add_voxels` 转为经 Taubin 平滑的泥模引导图，并仅在 2D 掩码内渲染该引导。离线 SDXL-Inpainting 通过 `POST /voxhammer/preview` 生成多种子候选图，经 `GET /jobs/{job_id}/files/{filename}` 查看后，将 `preview_id` 和 `candidate_index` 提交给 `POST /voxhammer/edit`。
+
+Editing accepts `bounds`, arbitrary non-rectangular `edit_voxels`, and user-sculpted `add_voxels` on a 64³ grid. The pipeline converts `add_voxels` to a Taubin-smoothed clay guide rendered within the 2D mask. `POST /voxhammer/preview` generates multi-seed previews with offline SDXL Inpainting. Retrieve the images with `GET /jobs/{job_id}/files/{filename}` and pass `preview_id` and `candidate_index` to `POST /voxhammer/edit`.
+
+严格体积选区掩码 `_region_ss_mask` 封装上游 VoxHammer 的 `ply_to_ss_mask`。`voxel_mask` 将 3D `region` 外的源体素和空白体素都锁为 `0`，`ss_latent_mask`（16³）与 `ss_self_kv_mask` 则将完全位于选区外的块锁为 `0`。在对称背包的单侧水瓶编辑中，上游掩码未锁定的空白区域在对侧生成了 1,184 个体素的伪水瓶，选区外共新增 3,061 个体素。启用严格掩码后，选区外新增与删除降为 **0 / 0**，选区内新增水瓶体素由 **566 增至 1,047**。
+
+The strict volumetric region mask `_region_ss_mask` wraps upstream VoxHammer’s `ply_to_ss_mask`. It locks both preserved source voxels and empty air outside the 3D `region` to `0` in `voxel_mask`, and locks blocks wholly outside the region to `0` in `ss_latent_mask` (16³) and `ss_self_kv_mask`. When adding a bottle to one side of a symmetric backpack, the upstream mask left empty air editable and produced a 1,184-voxel ghost bottle on the opposite side, with 3,061 out-of-region additions in total. The strict mask reduced out-of-region additions and deletions to **0 / 0** and increased in-region bottle additions from **566 to 1,047**.
+
+第一阶段引导消融中，默认的 `2d_only` 得到更干净的建筑轮廓和屋檐。可选的 `2d_plus_soft_init`（`skip_step=4`）使输出体积更贴合原始塑形体素。
+
+In the stage-1 guidance ablation, the default `2d_only` produced cleaner architectural silhouettes and eaves. The opt-in `2d_plus_soft_init` mode (`skip_step=4`) adhered more closely to the raw sculpted volume.
+
+![Exp A: Voxel-Shape-Guided 2-Story Pagoda Watchtower Roof Edit](docs/voxel-edit-v2-house-watchtower.png)
+
+![Exp B: Cross-Asset Non-Rectangular Side Voxel Edit on Backpack (Strict Region Mask)](docs/voxel-edit-v2-backpack-bottle.png)
+
+| 实验 / Experiment | 方案 / Variant | RTX 3090 实跑结果 / Verified RTX 3090 result |
+| --- | --- | --- |
+| A · `rev0.glb` 屋顶 → 双层日式瞭望塔 / roof → 2-story Japanese watchtower<br>`add_voxels=17,598` · 自适应相机 / Adaptive camera `(40°, 18°)` · SDXL Seed 777 | `2d_only`（默认 / default） | 21,916 顶点 / verts · 43,928 面 / faces。轮廓更干净 / Cleaner silhouette |
+| A | `2d_plus_soft_init` (`skip_step=4`) | 24,894 顶点 / verts · 49,979 面 / faces。上层体积更密实 / Denser upper volume |
+| B · `backpack_small.glb` 侧面 → 圆柱形保温水瓶 / side → cylindrical thermos bottle<br>`edit_voxels=3,927` · `add_voxels=2,793` · 自适应相机 / Adaptive camera `(-151.6°, 16°)` · SDXL Seed 42 | 上游掩码 / Upstream mask (`2d_only`) | 选区外新增 3,061 个体素，对侧出现伪水瓶 / 3,061 hallucinated out-of-region voxels, including an opposite-side ghost bottle |
+| B | 严格选区掩码 / Strict region mask (`2d_only`) | 19,130 → 19,592 体素 / voxels。选区内新增 1,047，选区外新增 0、删除 0 / 1,047 added inside, 0 added outside, 0 removed outside |
+| B | 严格选区掩码 / Strict region mask (`2d_plus_soft_init`) | 19,130 → 19,761 体素 / voxels。选区内新增 1,072，选区外新增 0、删除 0 / 1,072 added inside, 0 added outside, 0 removed outside |
+
 ## 仓库结构 / Repository Structure
 
 ```text
 VR-Crafter-NextPipeline/
 ├── pipeline/                  FastAPI sidecar and model adapters
+│   ├── voxel_edit.py          自适应选区投影与预览 / Adaptive selection projection and previews
+│   └── blender_projection.py  无界面 Blender 配准渲染 / Headless Blender co-registered rendering
 ├── benchmarks/
 │   ├── amodal3r/              QEM, render, inference, and evaluation
 │   └── voxhammer_img/         SDXL inpainting, local editing, and comparison
@@ -87,6 +119,7 @@ python -m pip install -r requirements.txt
 | `VOXHAMMER_IMAGE_MODEL` | 本地模型目录或 Hugging Face 模型 ID / Image model directory or Hugging Face repo ID |
 | `VOXHAMMER_RENDER_CACHE` | 父版渲染及特征缓存 / Parent render and feature cache directory |
 | `VOXHAMMER_BLENDER` | Blender 可执行文件 / Blender executable |
+| `SDXL_INPAINT_MODEL` | SDXL 重绘模型的本地目录或 Hugging Face 模型 ID / SDXL Inpainting model directory or Hugging Face repo ID |
 | `ARTDECO_CHECKPOINT` | 可选 ART-DECO 权重 / Optional ART-DECO checkpoint |
 | `DINOV2_ROOT` | 本地 DINOv2 源码目录 / Local DINOv2 checkout |
 | `HF_HOME` | Hugging Face 缓存根目录 / Hugging Face cache root |
@@ -104,19 +137,19 @@ export AMODAL3R_ROOT="$PWD/external/Amodal3R"
 export AMODAL3R_PYTHON="$PWD/envs/amodal3r/bin/python"
 export VOXHAMMER_ROOT="$PWD/external/VoxHammer"
 export VOXHAMMER_PYTHON="$PWD/envs/voxhammer/bin/python"
-uvicorn pipeline.server:app --host 127.0.0.1 --port 18088
+uvicorn pipeline.server:app --host localhost --port 18088
 ```
 
 在另一个终端检查状态并提交请求。Amodal3R 示例上传输入文件，VoxHammer 示例使用服务端文件路径。相对路径以 sidecar 的启动目录为准。 / From another terminal, check status and submit requests. The Amodal3R example uploads its inputs. The VoxHammer example uses server-local paths, resolved relative to the sidecar’s startup directory.
 
 ```bash
-curl -fsS http://127.0.0.1:18088/status
+curl -fsS http://localhost:18088/status
 
-curl -fsS http://127.0.0.1:18088/amodal3r \
+curl -fsS http://localhost:18088/amodal3r \
   -F 'image=@work/amodal/inputs/house-entrance/input.png' \
   -F 'mask=@work/amodal/inputs/house-entrance/mask.png'
 
-curl -fsS http://127.0.0.1:18088/voxhammer/edit \
+curl -fsS http://localhost:18088/voxhammer/edit \
   -H 'Content-Type: application/json' \
   -d '{
     "mode": "image",
@@ -131,6 +164,44 @@ curl -fsS http://127.0.0.1:18088/voxhammer/edit \
 `bounds` 使用 64³ Unity Y-up 网格中的闭区间 `[xmin, ymin, zmin, xmax, ymax, zmax]`。成功响应包含模型下载路径 `model_url` 和 Unity 体素坐标 `coords`。
 
 `bounds` uses inclusive `[xmin, ymin, zmin, xmax, ymax, zmax]` indices in the 64³ Unity Y-up grid. A successful response includes the GLB download path in `model_url` and Unity voxel coordinates in `coords`.
+
+### 体素编辑预览与提交 / Preview and commit a voxel edit
+
+在 `VOXHAMMER_PYTHON` 对应环境中安装 Diffusers、Transformers、Accelerate 和 PyTorch，并设置 `VOXHAMMER_BLENDER` 与 `SDXL_INPAINT_MODEL`。启用 `HF_HUB_OFFLINE=1` 前需在本地准备模型权重。
+
+Install Diffusers, Transformers, Accelerate, and PyTorch in the environment used by `VOXHAMMER_PYTHON` and configure `VOXHAMMER_BLENDER` and `SDXL_INPAINT_MODEL`. Make the model weights available locally before enabling `HF_HUB_OFFLINE=1`.
+
+向 `/voxhammer/preview` 提交 `parent_glb`、`prompt` 和 Unity 选区。可组合闭区间 `bounds`、`edit_voxels` 和 `add_voxels`，每个体素用整数 XYZ 三元组表示。响应返回投影、掩码、可选泥模引导图、对比拼图和候选图的下载路径。查看候选图后，向 `/voxhammer/edit` 提交相同的 `parent_glb`、返回的 `preview_id` 和从零开始的 `candidate_index`，以复用保存的选区。设置 `voxel_guidance_mode` 为 `2d_plus_soft_init` 可用塑形体素初始化 3D 编辑，该模式的 `skip_step` 默认为 `4`。
+
+Send `parent_glb`, `prompt`, and a Unity selection to `/voxhammer/preview`. Combine inclusive `bounds`, `edit_voxels`, and `add_voxels` as needed, using integer XYZ triples for individual voxels. The response provides download paths for the projection, mask, optional clay guide, comparison grid, and candidate images. After inspecting the candidates, send the same `parent_glb`, the returned `preview_id`, and a zero-based `candidate_index` to `/voxhammer/edit` to reuse the saved selection. Set `voxel_guidance_mode` to `2d_plus_soft_init` to initialize the 3D edit with the sculpted voxels. Its default `skip_step` is `4`.
+
+```bash
+base_url=http://localhost:18088
+curl -fsS "$base_url/voxhammer/preview" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "parent_glb": "data/rev0.glb",
+    "prompt": "A two-story Japanese watchtower roof with upturned eaves",
+    "bounds": [6, 37, 8, 57, 60, 53],
+    "seeds": [777, 123]
+  }' -o preview.json
+
+grid_url=$(python -c 'import json; print(json.load(open("preview.json"))["grid_url"])')
+curl -fsS "$base_url$grid_url" -o candidates_grid.png
+
+preview_id=$(python -c 'import json; print(json.load(open("preview.json"))["preview_id"])')
+candidate_index=0
+curl -fsS "$base_url/voxhammer/edit" \
+  -H 'Content-Type: application/json' \
+  -d @- <<JSON
+{
+  "parent_glb": "data/rev0.glb",
+  "preview_id": "$preview_id",
+  "candidate_index": $candidate_index,
+  "voxel_guidance_mode": "2d_only"
+}
+JSON
+```
 
 ### 复现实验与运行测试 / Reproduce benchmarks and run tests
 

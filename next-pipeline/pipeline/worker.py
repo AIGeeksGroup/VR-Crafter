@@ -14,7 +14,8 @@ from unittest.mock import patch
 
 from .artdeco import ArtDecoRefiner
 from .config import PipelineConfig
-from .voxel_mapping import GRID_SIZE, bounds_to_region, trellis_to_unity, unity_to_trellis
+from .voxel_edit import resolve_voxel_selection, run_preview_2d
+from .voxel_mapping import GRID_SIZE, trellis_to_unity, unity_to_trellis
 
 
 def export_mesh(mesh, path):
@@ -229,6 +230,40 @@ def _outer_shell(result, region, refiner):
     result[0, 0][indices] = torch.as_tensor(outer[indices], device=result.device, dtype=result.dtype)
 
 
+def _region_ss_mask(region, device, cross_kv_mask):
+    import torch
+
+    voxel_mask = torch.zeros(1, 1, GRID_SIZE, GRID_SIZE, GRID_SIZE, dtype=torch.float32, device=device)
+    if region:
+        voxel_mask[0, 0][tuple(zip(*region))] = 1.0
+
+    side = GRID_SIZE // 4
+    blocks = voxel_mask.reshape(1, 1, side, 4, side, 4, side, 4)
+    blocks = blocks.permute(0, 1, 3, 5, 7, 2, 4, 6).reshape(1, 64, side, side, side)
+    ss_latent_mask = blocks.any(dim=1, keepdim=True).repeat(1, 8, 1, 1, 1).float()
+    ss_self_kv_mask = (ss_latent_mask.reshape(1, 8, -1).permute(0, 2, 1).all(dim=2, keepdim=True)
+                       .repeat(1, 1, 1024).reshape(1, 4096, 16, 64).permute(0, 2, 1, 3).contiguous().float())
+    return voxel_mask, ss_latent_mask, ss_self_kv_mask, cross_kv_mask
+
+
+def _edit_inputs(request):
+    if not request.get("preview_dir"):
+        region, added, _ = resolve_voxel_selection(request.get("bounds"), request.get("edit_voxels"),
+                                                    request.get("add_voxels"))
+        return request, region, added
+    folder = Path(request["preview_dir"])
+    meta = json.loads((folder / "preview_meta.json").read_bytes())
+    if meta.get("parent_glb") and Path(meta["parent_glb"]).resolve() != Path(request["parent_glb"]).resolve():
+        raise ValueError("Preview belongs to a different parent GLB.")
+    index = request.get("candidate_index", 0)
+    if not 0 <= index < len(meta["candidates"]):
+        raise ValueError("candidate_index outside preview candidates.")
+    seed = int(meta["candidates"][index]["seed"])
+    request = dict(request, src_image=folder / "2d_render.png", mask_image=folder / "2d_mask.png",
+                   edit_image=folder / f"2d_edit_seed{seed}.png")
+    return request, set(map(tuple, meta["region_trellis"])), set(map(tuple, meta["add_trellis"]))
+
+
 def voxhammer(request, folder, config):
     import inference as official
     import numpy as np
@@ -237,6 +272,11 @@ def voxhammer(request, folder, config):
     import utils3d
     from voxhammer import edit_pipeline
 
+    request, region, added = _edit_inputs(request)
+    guidance = request.get("voxel_guidance_mode", "2d_only")
+    if guidance not in ("2d_only", "2d_plus_soft_init"):
+        raise ValueError("Unknown voxel guidance mode.")
+    soft_init = guidance == "2d_plus_soft_init" and bool(added)
     mode = request.get("mode", "image")
     cfg = request.get("cfg", [5.0, 6.0, 0.0, 3.0])
     if len(cfg) != 4 or not all(math.isfinite(value) for value in cfg):
@@ -261,21 +301,35 @@ def voxhammer(request, folder, config):
         raise ValueError("Set ARTDECO_CHECKPOINT for an explicit ART-DECO override.")
     if (is_text or override) and config.artdeco_checkpoint:
         refiner = ArtDecoRefiner(config.artdeco_checkpoint, config.artdeco_threshold, config.artdeco_device)
-    region = set(unity_to_trellis(bounds_to_region(request["bounds"])))
     render = folder / "render"
     _prepare_render(official, request["parent_glb"], render,
                     request.get("render_cache_dir") or config.voxhammer_render_cache)
     native = edit_pipeline.ply_to_coords(str(render / "voxels.ply")).cpu().tolist()
-    deleted = [cell for cell in native if tuple(cell) in region]
-    if not 0 < len(deleted) < len(native):
-        raise ValueError("The edit box must select part of the rendered surface.")
-    utils3d.io.write_ply(str(render / "voxels_delete.ply"), (np.asarray(deleted) + 0.5) / GRID_SIZE - 0.5)
+    occupied = set(map(tuple, native))
+    if not occupied.difference(region) or not (added or occupied.intersection(region)):
+        raise ValueError("Select part of the rendered surface or add voxels while retaining source geometry.")
+    utils3d.io.write_ply(str(render / "voxels_delete.ply"), (np.asarray(sorted(region)) + 0.5) / GRID_SIZE - 0.5)
 
     denoise = edit_pipeline.sample_sparse_structure_denoise
+    orig_ply_to_ss_mask = edit_pipeline.ply_to_ss_mask
     actual = []
 
+    def region_mask(coords_preserve, pre_mask):
+        orig_voxel_mask, _, _, cross_kv_mask = orig_ply_to_ss_mask(coords_preserve, pre_mask)
+        return _region_ss_mask(region, orig_voxel_mask.device, cross_kv_mask)
+
+    def guide_encoder_input(module, inputs):
+        guide = inputs[0].clone()
+        guide[0, 0][tuple(zip(*region))] = 0
+        guide[0, 0][tuple(zip(*added))] = 1
+        return (guide, *inputs[1:])
+
     def sparse_target(*args, **kwargs):
-        result = denoise(*args, **kwargs)
+        with ExitStack() as hooks:
+            if soft_init:
+                encoder = pipeline.models["sparse_structure_encoder"]
+                hooks.enter_context(encoder.register_forward_pre_hook(guide_encoder_input))
+            result = denoise(*args, **kwargs)
         if is_text or override:
             _outer_shell(result, region, refiner)
         else:
@@ -291,13 +345,14 @@ def voxhammer(request, folder, config):
     pipeline.cuda()
     with TemporaryDirectory(dir=folder) as tmp, ExitStack() as stack:
         stack.enter_context(patch.object(edit_pipeline, "torch", TripletTorch()))
+        stack.enter_context(patch.object(edit_pipeline, "ply_to_ss_mask", region_mask))
         stack.enter_context(patch.object(edit_pipeline, "sample_sparse_structure_denoise", sparse_target))
         raw = Path(tmp) / "edited.glb"
         official.run_3d_editing(
             pipeline, str(render), str(raw), str(conditioning), is_text=is_text,
             source_prompt=request["source_prompt"] if is_text else "",
             target_prompt=request["target_prompt"] if is_text else "",
-            cfg=cfg,
+            cfg=cfg, re_init=soft_init, skip_step=request.get("skip_step", 4 if soft_init else 0),
         )
         if not actual:
             raise RuntimeError("VoxHammer returned no edited sparse structure.")
@@ -308,12 +363,13 @@ def voxhammer(request, folder, config):
 def run_job(kind, request, folder, config=None):
     """Run one job per process. Upstream tools resolve helper scripts against cwd."""
     config = config or PipelineConfig.from_env()
-    handlers = {"amodal3r": (config.amodal3r_root, amodal), "voxhammer": (config.voxhammer_root, voxhammer)}
+    handlers = {"amodal3r": (config.amodal3r_root, amodal), "voxhammer": (config.voxhammer_root, voxhammer),
+                "preview2d": (None, run_preview_2d)}
     root, handler = handlers[kind]
-    if not root or not root.is_dir():
+    if kind != "preview2d" and (not root or not root.is_dir()):
         raise ValueError(f"Set {kind.upper()}_ROOT to the runtime checkout.")
     request = dict(request)
-    for key in ("image", "mask", "parent_glb", "render_cache_dir", *_IMAGE_FILES):
+    for key in ("image", "mask", "parent_glb", "preview_dir", "render_cache_dir", *_IMAGE_FILES):
         if request.get(key):
             request[key] = str(Path(request[key]).expanduser().resolve())
     folder = Path(folder).resolve()
@@ -322,6 +378,8 @@ def run_job(kind, request, folder, config=None):
                    if (value := getattr(config, name))}
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, environment))
+        if kind == "preview2d":
+            return handler(request, folder, config)
         stack.enter_context(patch.object(sys, "path", [str(root), *sys.path]))
         stack.callback(os.chdir, Path.cwd())
         os.chdir(root)
@@ -333,7 +391,7 @@ def run_job(kind, request, folder, config=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runtime", choices=("amodal3r", "voxhammer"))
+    parser.add_argument("runtime", choices=("amodal3r", "voxhammer", "preview2d"))
     parser.add_argument("request", type=Path)
     args = parser.parse_args()
     run_job(args.runtime, json.loads(args.request.read_text(encoding="utf-8-sig")), args.request.parent)
