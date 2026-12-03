@@ -7,9 +7,32 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from .config import SDXL_MODEL
-from .voxel_mapping import GRID_SIZE, bounds_to_region, unity_to_trellis
+from .artdeco import ArtDecoRefiner
+from .voxel_mapping import GRID_SIZE, bounds_to_region, trellis_to_unity, unity_to_trellis
 
 NEGATIVE_PROMPT = "distorted geometry, floating parts, extra objects, text, watermark"
+DELETE_PROMPT = "clean seamless empty white studio background, neatly finished cut surface"
+
+
+def _voxelize_parent_trellis(parent_glb, n_samples=60000):
+    import numpy as np
+    import trimesh
+
+    scene = trimesh.load(parent_glb, force="scene", process=False)
+    mesh = scene.to_mesh() if hasattr(scene, "to_mesh") else scene.dump(concatenate=True)
+    points, _ = trimesh.sample.sample_surface(mesh, n_samples)
+    points = points[:, [0, 2, 1]]
+    points[:, 1] *= -1
+    cells = np.clip(np.floor((points + 0.5) * GRID_SIZE), 0, GRID_SIZE - 1)
+    return set(map(tuple, cells.astype(int).tolist()))
+
+
+def detailize_voxels_with_artdeco(parent_glb, region_trellis, add_trellis, checkpoint,
+                                  threshold=2.0, device="cuda", refiner=None):
+    combined = (_voxelize_parent_trellis(parent_glb) - region_trellis) | add_trellis
+    refiner = refiner or ArtDecoRefiner(checkpoint, threshold, device)
+    refined = refiner.refine(sorted(trellis_to_unity(combined)), surface_only=False)
+    return region_trellis.intersection(unity_to_trellis(refined)) or set(add_trellis)
 
 
 def resolve_voxel_selection(bounds=None, edit_voxels=None, add_voxels=None, dilate_mask=0):
@@ -157,7 +180,8 @@ def render_edit_projection(parent_glb, mask_cells_trellis, add_cells_trellis, ou
 
 def generate_2d_candidates(src_image, mask_image, out_dir, prompt, negative_prompt=NEGATIVE_PROMPT,
                            guide_image=None, seeds=(42, 123, 777), strength=None, guidance_scale=8.5,
-                           steps=35, blur_mask=4, inpaint_model=SDXL_MODEL):
+                           steps=35, blur_mask=4, inpaint_model=SDXL_MODEL, edit_operation="replace",
+                           sdxl_cache=None):
     import torch
     from diffusers import StableDiffusionXLInpaintPipeline
     from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
@@ -167,6 +191,12 @@ def generate_2d_candidates(src_image, mask_image, out_dir, prompt, negative_prom
     initial = _read_image(guide_image, "RGB") if guide_image else source
     if source.size != hard.size or initial.size != source.size or not hard.getbbox():
         raise ValueError("Preview images require matching dimensions and a nonempty mask.")
+    if edit_operation not in ("replace", "delete"):
+        raise ValueError("Unknown edit operation.")
+    if edit_operation == "delete" and guide_image is None:
+        initial = Image.composite(Image.new("RGB", source.size, "white"), source, hard)
+        if strength is None:
+            strength = 0.98
     if strength is None:
         strength = 0.82 if guide_image else 0.95
     if not 0 < strength <= 1 or int(steps * strength) < 1:
@@ -182,15 +212,18 @@ def generate_2d_candidates(src_image, mask_image, out_dir, prompt, negative_prom
         "local_files_only": os.getenv("HF_HUB_OFFLINE") == "1",
         "torch_dtype": torch.float16 if device == "cuda" else torch.float32,
     }
-    if device == "cuda":
+    pipe = None if sdxl_cache is None else sdxl_cache.get(inpaint_model)
+    if pipe is None and device == "cuda":
         try:
             pipe = StableDiffusionXLInpaintPipeline.from_pretrained(
                 inpaint_model, variant="fp16", **load_kwargs)
         except (OSError, ValueError):
             pipe = StableDiffusionXLInpaintPipeline.from_pretrained(inpaint_model, **load_kwargs)
-    else:
+    elif pipe is None:
         pipe = StableDiffusionXLInpaintPipeline.from_pretrained(inpaint_model, **load_kwargs)
     pipe = pipe.to(device)
+    if sdxl_cache is not None:
+        sdxl_cache[inpaint_model] = pipe
     panels = []
 
     def panel(label, pixels):
@@ -223,18 +256,45 @@ def generate_2d_candidates(src_image, mask_image, out_dir, prompt, negative_prom
     return candidates
 
 
-def run_preview_2d(request, folder, config):
+def run_preview_2d(request, folder, config, *, sdxl_cache=None, artdeco_cache=None):
     folder = Path(folder)
+    operation = request.get("edit_operation", "replace")
+    if operation not in ("replace", "delete"):
+        raise ValueError("Unknown edit operation.")
+    if operation == "delete" and request.get("add_voxels"):
+        raise ValueError("Delete operation does not accept add_voxels.")
+    prompt = request.get("prompt", DELETE_PROMPT if operation == "delete" else None)
+    if not prompt:
+        raise ValueError("Supply a preview prompt.")
     region, added, mask = resolve_voxel_selection(request.get("bounds"), request.get("edit_voxels"),
                                                   request.get("add_voxels"), request.get("dilate_mask", 1))
+    metadata = {}
+    if request.get("artdeco_detailize"):
+        checkpoint = request.get("artdeco_checkpoint") or config.artdeco_checkpoint
+        if not added or not checkpoint or not Path(checkpoint).is_file():
+            raise ValueError("ART-DECO detailization requires added voxels and an existing checkpoint.")
+        threshold = request.get("artdeco_threshold")
+        threshold = config.artdeco_threshold if threshold is None else threshold
+        key = (Path(checkpoint).resolve(), threshold)
+        device = config.artdeco_device
+        refiner = None
+        if artdeco_cache is not None:
+            if key not in artdeco_cache:
+                artdeco_cache[key] = ArtDecoRefiner(*key, device)
+            refiner = artdeco_cache[key].to(device)
+        metadata.update(raw_add_trellis=sorted(added), artdeco_detailized=True,
+                        artdeco_checkpoint=Path(checkpoint).name)
+        added = detailize_voxels_with_artdeco(request["parent_glb"], region, added, checkpoint,
+                                              threshold, device, refiner)
     summary = render_edit_projection(request["parent_glb"], mask, added, folder, config.voxhammer_blender,
                                      dict(azimuth_deg=request.get("camera_azimuth"),
                                           elevation_deg=request.get("camera_elevation")), edit_cells_trellis=region)
     options = {key: request[key] for key in ("negative_prompt", "seeds", "guidance_scale", "steps") if key in request}
-    candidates = generate_2d_candidates(folder / summary["render"], folder / summary["mask"], folder, request["prompt"],
+    candidates = generate_2d_candidates(folder / summary["render"], folder / summary["mask"], folder, prompt,
                                         guide_image=folder / summary["guide"] if summary["guide"] else None,
                                         strength=request.get("guide_strength"), inpaint_model=config.sdxl_inpaint_model,
-                                        **options)
+                                        edit_operation=operation, sdxl_cache=sdxl_cache, **options)
+    summary.update(metadata)
     summary.update(region_trellis=sorted(region), add_trellis=sorted(added), candidates=candidates,
                    grid="candidates_grid.png", parent_glb=str(Path(request["parent_glb"]).resolve()))
     pending = folder / "preview_meta.tmp"

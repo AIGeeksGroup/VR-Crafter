@@ -1,4 +1,6 @@
 """Standalone HTTP interface to process-isolated reconstruction workers."""
+import atexit
+from contextlib import ExitStack, suppress
 import json
 import logging
 import os
@@ -6,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -16,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from .config import PipelineConfig
-from .voxel_edit import NEGATIVE_PROMPT
+from .voxel_edit import DELETE_PROMPT, NEGATIVE_PROMPT
 from .voxel_mapping import GRID_SIZE
 
 app = FastAPI(title="VR-Crafter Next Pipeline")
@@ -44,7 +47,12 @@ class SelectionRequest(BaseModel):
 
 
 class PreviewRequest(SelectionRequest):
-    prompt: Annotated[str, Field(min_length=1)]
+    prompt: Annotated[str, Field(min_length=1)] | None = None
+    edit_operation: Literal["replace", "delete"] = "replace"
+    artdeco_detailize: bool = False
+    artdeco_checkpoint: str | None = None
+    artdeco_threshold: Annotated[FiniteFloat, Field(gt=0)] | None = None
+
     negative_prompt: str = NEGATIVE_PROMPT
     seeds: Annotated[list[int], Field(min_length=1)] = [42, 123, 777]
     guide_strength: Annotated[FiniteFloat, Field(gt=0, le=1)] | None = None
@@ -56,6 +64,13 @@ class PreviewRequest(SelectionRequest):
 
     @model_validator(mode="after")
     def validate_candidates(self):
+        if self.edit_operation == "delete":
+            if self.add_voxels:
+                raise ValueError("Delete operation does not accept add_voxels.")
+            if self.prompt is None:
+                self.prompt = DELETE_PROMPT
+        elif self.prompt is None:
+            raise ValueError("Supply a preview prompt.")
         if len(set(self.seeds)) != len(self.seeds):
             raise ValueError("Candidate seeds must be distinct.")
         strength = self.guide_strength or (0.82 if self.add_voxels else 0.95)
@@ -65,6 +80,7 @@ class PreviewRequest(SelectionRequest):
 
 
 class EditRequest(SelectionRequest):
+    fast_preview: bool = False
     mode: Literal["image", "text"] = "image"
     preview_id: UUID | None = None
     candidate_index: Annotated[int, Field(ge=0)] = 0
@@ -113,6 +129,65 @@ def _new_job(config):
     return folder
 
 
+class _ResidentWorkerPool:
+    def __init__(self):
+        self.locks = {runtime: threading.Lock() for runtime in ("voxhammer", "amodal3r")}
+        self.processes = {}
+
+    def _stop(self, key):
+        proc = self.processes.pop(key, None)
+        if proc is not None:
+            with suppress(OSError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+
+    def close(self):
+        with ExitStack() as stack:
+            for lock in self.locks.values():
+                stack.enter_context(lock)
+            for key in list(self.processes):
+                self._stop(key)
+
+    def run(self, runtime, python, root, kind, request_file, env):
+        key = (runtime, str(python), str(root))
+        with self.locks[runtime]:
+            for attempt in range(2):
+                proc = self.processes.get(key)
+                if proc is None or proc.poll() is not None:
+                    self._stop(key)
+                    proc = subprocess.Popen(
+                        [str(python), "-m", "pipeline.worker", "serve", runtime],
+                        cwd=Path(__file__).resolve().parents[1], env=env, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                    )
+                    self.processes[key] = proc
+                try:
+                    job = dict(kind=kind, request_file=str(request_file.resolve()))
+                    proc.stdin.write(json.dumps(job) + "\n")
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise BrokenPipeError("Resident worker exited without a response.")
+                except OSError:
+                    self._stop(key)
+                    if attempt:
+                        raise
+                    continue
+                result = json.loads(line)
+                if not result["ok"]:
+                    raise ValueError(result["error"])
+                return
+
+
+_resident_pool = _ResidentWorkerPool()
+atexit.register(_resident_pool.close)
+
+
 def _dispatch(kind, body, config, folder):
     runtime = "voxhammer" if kind == "preview2d" else kind
     python = getattr(config, runtime + "_python")
@@ -151,10 +226,13 @@ def _dispatch(kind, body, config, folder):
         if isinstance(value, Path):
             env["VRCRAFTER_PIPELINE_WORK_DIR" if key == "work_dir" else key.upper()] = str(value)
     try:
-        with (folder / "worker.log").open("wb") as log:
-            subprocess.run([str(python), "-m", "pipeline.worker", kind, str(request_file)],
-                           cwd=Path(__file__).resolve().parents[1], env=env, stdout=log,
-                           stderr=subprocess.STDOUT, check=True)
+        if config.resident_worker:
+            _resident_pool.run(runtime, python, root, kind, request_file, env)
+        else:
+            with (folder / "worker.log").open("wb") as log:
+                subprocess.run([str(python), "-m", "pipeline.worker", kind, str(request_file)],
+                               cwd=Path(__file__).resolve().parents[1], env=env, stdout=log,
+                               stderr=subprocess.STDOUT, check=True)
         if kind == "preview2d":
             meta = json.loads((folder / "preview_meta.json").read_bytes())
             prefix = f"/jobs/{folder.name}/files/"

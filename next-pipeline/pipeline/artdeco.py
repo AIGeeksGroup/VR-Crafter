@@ -41,7 +41,12 @@ class ArtDecoRefiner:
         self.layers.load_state_dict(weights, strict=True)
         self.layers.to(device).eval()
 
-    def refine(self, coords):
+    def to(self, device):
+        self.layers.to(device)
+        self.device = device
+        return self
+
+    def refine(self, coords, *, surface_only=True):
         import torch
         from torch.nn import functional as F
 
@@ -63,6 +68,8 @@ class ArtDecoRefiner:
             support = F.max_pool3d(coarse, 3, stride=1, padding=1)
             density = F.softplus(density) * F.interpolate(support, scale_factor=4, mode="nearest")
             occ = F.max_pool3d(density, 2)[0, 0] >= self.threshold
+            if not surface_only:
+                return sorted(trellis_to_unity(torch.nonzero(occ)[:, [2, 1, 0]].cpu().tolist(), GRID_SIZE))
             pad = F.pad(occ, (1, 1, 1, 1, 1, 1))
             inner = (pad[:-2, 1:-1, 1:-1] & pad[2:, 1:-1, 1:-1]
                      & pad[1:-1, :-2, 1:-1] & pad[1:-1, 2:, 1:-1]

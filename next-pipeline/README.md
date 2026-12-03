@@ -86,6 +86,34 @@ In the stage-1 guidance ablation, the default `2d_only` produced cleaner archite
 | B | 严格选区掩码 / Strict region mask (`2d_only`) | 19,130 → 19,592 体素 / voxels。选区内新增 1,047，选区外新增 0、删除 0 / 1,047 added inside, 0 added outside, 0 removed outside |
 | B | 严格选区掩码 / Strict region mask (`2d_plus_soft_init`) | 19,130 → 19,761 体素 / voxels。选区内新增 1,072，选区外新增 0、删除 0 / 1,072 added inside, 0 added outside, 0 removed outside |
 
+### 4. T1 v2.1: Pre-Edit ART-DECO Detailization, Pure Deletion, Fast Preview & Resident Worker / 前置 ART-DECO 细节化、纯删除、快速预览与常驻显存服务
+
+**前置 ART-DECO 粗体素细节化（`artdeco_detailize=true`）。** 泥模引导投影前，按 ART-DECO 论文的方法，将完整物体的粗体素上下文 `(parent - region) | add_voxels` 以 32³ 网格送入 3D CNN（`a_Japanese_palace.ckpt`），将 128³ 输出转回 64³ 后严格裁回 `region`。在 `rev0.glb` 屋顶上，仅用两个粗略的 VR 长方体即可塑出外挑翘檐。SDXL 种子 777 与 T1 VoxHammer 的输出由浅色帐篷状屋顶变为轮廓清晰的三层深灰瓦日式宫殿屋顶。
+
+**Pre-Edit ART-DECO Coarse Voxel Detailizer (`artdeco_detailize=true`).** Following the ART-DECO paper, the pipeline feeds the full-object coarse context `(parent - region) | add_voxels` into the 3D CNN (`a_Japanese_palace.ckpt`) on a 32³ grid. It converts the 128³ output back to 64³ and crops it strictly to `region` before projecting the clay guide. From just two crude rectangular VR boxes on the `rev0.glb` roof, ART-DECO sculpts overhanging, upturned eaves. With SDXL seed 777 and T1 VoxHammer, the edit goes from a pale tent-like roof to a crisp three-tier, dark-gray tiled Japanese palace roof. [ART-DECO paper](https://doi.org/10.1145/3757377.3763877)
+
+**纯删除模式（`edit_operation="delete"`）。** 在 SDXL 重绘前将掩码内像素置为纯白（`strength=0.98`，提示词可选），并用 `_region_ss_mask` 约束 3D 编辑。SDXL 种子 42 移除了 `backpack_small.glb` 侧面突出的卷垫，五个视角均显示切口完整封合。
+
+**Pure Deletion Mode (`edit_operation="delete"`).** The pipeline erases masked pixels to pure white before SDXL inpainting (`strength=0.98`, optional prompt) and constrains the 3D edit with `_region_ss_mask`. The edit with SDXL seed 42 removes the protruding side rolled mat from `backpack_small.glb` and cleanly seals the cut side in all five views.
+
+**常驻 GPU 工作进程（`VRCRAFTER_RESIDENT_WORKER=1`）与快速顶点色预览（`fast_preview=true`）。** 常驻进程跨 HTTP 请求缓存模型，在 `preview2d` 与 `voxhammer` 之间自动将模型卸载到 CPU，并隔离原生 stdout/stderr 日志。每个任务重置 autograd，并调用 `gc.collect()` 与 `torch.cuda.empty_cache()`，消除上游 VoxHammer 的跨任务 autograd 泄漏。
+
+**Resident GPU Worker (`VRCRAFTER_RESIDENT_WORKER=1`) & Fast Vertex-Color Preview (`fast_preview=true`).** The worker keeps models warm across HTTP requests, automatically offloads models to the CPU between `preview2d` and `voxhammer`, and isolates native stdout/stderr logs. Per-job autograd reset, `gc.collect()`, and `torch.cuda.empty_cache()` eliminate upstream VoxHammer’s inter-job autograd leak.
+
+![Exp C: Pre-Edit ART-DECO Coarse Box Detailization & Fast Preview Comparison](docs/voxel-edit-v21-artdeco-palace.png)
+
+![Exp D: Pure Deletion Mode on Backpack Side Rolled Mat](docs/voxel-edit-v21-pure-delete.png)
+
+| 实验 / Experiment | 方案 / Variant | RTX 3090 实跑结果 / Verified RTX 3090 result |
+| --- | --- | --- |
+| C · SDXL Seed 777 | 原始长方体 / Raw boxes · `expC_raw_3d` | 两个长方体共 20,768 个体素，输出 18,102 个体素 / 20,768 voxels across two boxes, 18,102 output voxels |
+| C · SDXL Seed 777 | 前置 ART-DECO / Pre-edit ART-DECO · `expC_artdeco_3d` | 翘檐引导 20,853 个体素，输出 17,608 个体素 / 20,853 guide voxels with upturned eaves, 17,608 output voxels · 前向推理 / Forward pass **<0.1 s** |
+| D · SDXL Seed 42 | 纯删除 / Pure deletion · `expD_delete_3d` | 19,130 → 17,944 体素 / voxels。选区内删除 **1,316**，选区外新增 **0**、删除 **0** / **1,316** deleted inside, **0** added and **0** deleted outside |
+| HTTP 1 | 冷启动，完整 GLB / Cold start, full GLB | **417.58 s** · **2.74 MB** |
+| HTTP 2 | 常驻热运行，完整 GLB / Warm resident, full GLB · `expD_delete_3d` | **290.46 s** · 比冷启动快约 127 s / ~127 s faster than cold |
+| HTTP 3 | 常驻热运行，快速预览 / Warm resident, `fast_preview=true` · `expC_artdeco_fast` | **260.17 s** · **1.13 MB** · 比冷启动快 **38%**，保留相同的 **17,608** 个体素并使用高斯 DC 顶点色 / **38%** faster than cold, identical **17,608** voxels with Gaussian DC vertex colors |
+| HTTP 1–3 | 每次任务结束后 / After each consecutive job | 显存均为 **7,244 MiB**，泄漏 **0 MiB** / **7,244 MiB** VRAM each, **0 MiB** leak |
+
 ## 仓库结构 / Repository Structure
 
 ```text
@@ -126,6 +154,7 @@ python -m pip install -r requirements.txt
 | `TORCH_HOME` | PyTorch Hub 缓存根目录 / PyTorch Hub cache root |
 | `U2NET_HOME` | 背景移除模型缓存 / Background removal model cache |
 | `CUDA_VISIBLE_DEVICES` | 推理进程可见的 GPU / GPUs visible to inference processes |
+| `VRCRAFTER_RESIDENT_WORKER` | `1` 启用跨 HTTP 请求的常驻模型缓存，默认 `0` / `1` enables resident model caching across HTTP requests, defaults to `0` |
 | `IMAGE_PYTHON` | 为 Blender 图像处理提供 Pillow 的解释器 / Python with Pillow for Blender image processing |
 
 ### 启动 FastAPI sidecar / Start the FastAPI sidecar
@@ -174,6 +203,10 @@ Install Diffusers, Transformers, Accelerate, and PyTorch in the environment used
 向 `/voxhammer/preview` 提交 `parent_glb`、`prompt` 和 Unity 选区。可组合闭区间 `bounds`、`edit_voxels` 和 `add_voxels`，每个体素用整数 XYZ 三元组表示。响应返回投影、掩码、可选泥模引导图、对比拼图和候选图的下载路径。查看候选图后，向 `/voxhammer/edit` 提交相同的 `parent_glb`、返回的 `preview_id` 和从零开始的 `candidate_index`，以复用保存的选区。设置 `voxel_guidance_mode` 为 `2d_plus_soft_init` 可用塑形体素初始化 3D 编辑，该模式的 `skip_step` 默认为 `4`。
 
 Send `parent_glb`, `prompt`, and a Unity selection to `/voxhammer/preview`. Combine inclusive `bounds`, `edit_voxels`, and `add_voxels` as needed, using integer XYZ triples for individual voxels. The response provides download paths for the projection, mask, optional clay guide, comparison grid, and candidate images. After inspecting the candidates, send the same `parent_glb`, the returned `preview_id`, and a zero-based `candidate_index` to `/voxhammer/edit` to reuse the saved selection. Set `voxel_guidance_mode` to `2d_plus_soft_init` to initialize the 3D edit with the sculpted voxels. Its default `skip_step` is `4`.
+
+预览时设置 `artdeco_detailize=true` 可在泥模投影前细化 `add_voxels`，或设置 `edit_operation="delete"` 进行纯删除（`prompt` 可选）。提交编辑时设置 `fast_preview=true` 可快速导出带顶点色的 GLB。
+
+Set `artdeco_detailize=true` in the preview request to refine `add_voxels` before clay guide projection, or set `edit_operation="delete"` for pure deletion (`prompt` is optional). Set `fast_preview=true` in the edit request to export a fast vertex-color GLB.
 
 ```bash
 base_url=http://localhost:18088

@@ -1,6 +1,8 @@
 """CPU contracts for voxel geometry, runtime adapters and HTTP dispatch."""
 from dataclasses import fields
+import io
 import json
+import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -23,7 +25,8 @@ from pipeline.voxel_mapping import bounds_to_region, build_voxel_payload, trelli
 def config(tmp_path, monkeypatch):
     for field in fields(PipelineConfig):
         monkeypatch.delenv(field.name.upper(), raising=False)
-    for key in ("ARTDECO_DENSITY_THRESHOLD", "VOXHAMMER_MODEL", "VRCRAFTER_PIPELINE_WORK_DIR"):
+    for key in ("ARTDECO_DENSITY_THRESHOLD", "VOXHAMMER_MODEL", "VRCRAFTER_PIPELINE_WORK_DIR",
+                "VRCRAFTER_RESIDENT_WORKER"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
     return PipelineConfig.from_env()
@@ -40,6 +43,7 @@ def test_config(config, monkeypatch, tmp_path):
         if getattr(config, field.name) is None:
             monkeypatch.setenv(field.name.upper(), "private-runtime")
     monkeypatch.setenv("VOXHAMMER_MODEL", "custom")
+    monkeypatch.setenv("VRCRAFTER_RESIDENT_WORKER", "1")
     monkeypatch.setenv("ARTDECO_DENSITY_THRESHOLD", "2.5")
     changed = PipelineConfig.from_env()
     assert changed.voxhammer_root == tmp_path / "private-runtime"
@@ -175,6 +179,9 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
     ed = SimpleNamespace(torch=torch, ply_to_ss_mask=orig_mask,
                          ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
                          sample_sparse_structure_denoise=lambda: grid.clone())
+    normal_export = Mock(side_effect=AssertionError("Unexpected texture bake"))
+    ed.postprocessing_utils = SimpleNamespace(to_glb=normal_export,
+                                              postprocess_mesh=lambda vertices, faces, **kw: (vertices, faces))
     module(monkeypatch, "voxhammer", edit_pipeline=ed)
     module(monkeypatch, "utils3d", io=SimpleNamespace(write_ply=Mock()))
     pipe = Mock()
@@ -220,11 +227,16 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
             edited = ed.sample_sparse_structure_denoise()
         assert edited[0, 0, 2, 2, 2].item() == (mode not in ("text", "override"))
         assert edited[0, 0, 1, 1, 1] == 1  # Interior cell outside the edit box.
-        trimesh.creation.box().export(raw)
+        mesh = trimesh.creation.box()
+        if mode == "arbitrary":
+            mesh = ed.postprocessing_utils.to_glb(None, mesh, texture_size=1024)
+            assert mesh.visual.kind == "vertex"
+        mesh.export(raw)
 
     module(monkeypatch, "inference", run_3d_editing=edit, run_3d_rendering=render, run_feature_extraction=features)
     request = dict(bounds=[61, 2, 61]*2, parent_glb=parent, **images)
     if mode == "arbitrary":
+        request["fast_preview"] = True
         del request["bounds"]
         request["edit_voxels"] = trellis_to_unity([(2, 2, 2), (3, 2, 2), (2, 2, 3)])
     if mode == "soft_preview":
@@ -256,7 +268,36 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
         config.voxhammer_text_model if mode == "text" else config.voxhammer_image_model)
     assert refiner.called == (mode == "override")
     assert ed.torch is torch
+    assert ed.postprocessing_utils.to_glb is normal_export
     assert ed.ply_to_ss_mask is orig_mask
+
+
+@pytest.mark.parametrize("grad_enabled", [True, False])
+def test_voxhammer_restores_grad_mode_between_jobs(config, tmp_path, images, monkeypatch, grad_enabled):
+    grid = torch.zeros((1, 1, 64, 64, 64))
+    grid[0, 0, 0, 0, 0] = 1
+    ed = SimpleNamespace(torch=torch, ply_to_ss_mask=Mock(),
+                         ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
+                         sample_sparse_structure_denoise=lambda: grid.clone())
+    module(monkeypatch, "voxhammer", edit_pipeline=ed)
+    module(monkeypatch, "utils3d", io=SimpleNamespace(write_ply=Mock()))
+    module(monkeypatch, "trellis.pipelines", TrellisImageTo3DPipeline=Mock())
+    monkeypatch.setattr(worker, "_prepare_render", Mock())
+
+    def edit(pipeline, render, raw, conditioning, **options):
+        assert torch.is_grad_enabled() is False
+        ed.sample_sparse_structure_denoise()
+        ed.torch.set_grad_enabled(True)
+        assert torch.is_grad_enabled() is True
+        trimesh.creation.box().export(raw)
+
+    module(monkeypatch, "inference", run_3d_editing=edit)
+    request = dict(bounds=[61, 2, 61]*2, parent_glb=tmp_path / "parent.glb", **images)
+    pipeline_cache = {}
+    with torch.set_grad_enabled(grad_enabled):
+        for _ in range(2):
+            assert worker.voxhammer(request, tmp_path, config, pipeline_cache=pipeline_cache) == [(63, 0, 63)]
+            assert torch.is_grad_enabled() is grad_enabled
 
 
 def test_amodal(config, images, tmp_path, monkeypatch):
@@ -441,3 +482,183 @@ def test_unconfigured_service(config, images):
     with TestClient(server.app) as client:
         response = client.post("/amodal3r", json={"image": images["src_image"], "mask": images["mask_image"]})
     assert response.status_code == 503 and "AMODAL3R_PYTHON" in response.json()["detail"]
+
+
+def test_artdeco_solid_and_surface():
+    refiner = ArtDecoRefiner.__new__(ArtDecoRefiner)
+    refiner.layers = {"upsample": torch.nn.Upsample(scale_factor=4)}
+    refiner.device = "cpu"
+    refiner.threshold = 0.5
+    coords = trellis_to_unity([(10, 12, 14)])
+    solid = set(unity_to_trellis(refiner.refine(coords, surface_only=False)))
+    shell = set(unity_to_trellis(refiner.refine(coords)))
+    assert len(solid) == 6**3 and len(shell) == 6**3 - 4**3
+    assert (10, 12, 14) in solid - shell
+    assert shell < solid
+
+
+def test_parent_voxelization(tmp_path, monkeypatch):
+    path = tmp_path / "parent.glb"
+    trimesh.creation.box().export(path)
+    sampler = Mock(return_value=(np.array([[0.5, -0.5, -0.25], [0.5, -0.5, -0.25]]), []))
+    monkeypatch.setattr(trimesh.sample, "sample_surface", sampler)
+    assert voxel_edit._voxelize_parent_trellis(path) == {(63, 48, 0)}
+    mesh, count = sampler.call_args.args
+    assert isinstance(mesh, trimesh.Trimesh) and count == 60000
+
+
+def test_detailize_context_and_crop(monkeypatch):
+    wall, removed, added, detail = [(i, 4, 5) for i in range(4)]
+    monkeypatch.setattr(voxel_edit, "_voxelize_parent_trellis", lambda _: {removed, wall})
+    refiner = Mock()
+    for output, expected in (([wall, detail], {detail}), ([wall], {added})):
+        refiner.refine.return_value = trellis_to_unity(output)
+        result = voxel_edit.detailize_voxels_with_artdeco("parent.glb", {removed, added, detail},
+                                                         {added}, None, refiner=refiner)
+        assert result == expected
+        refiner.refine.assert_called_with(sorted(trellis_to_unity([wall, added])), surface_only=False)
+
+
+def test_detailized_projection(config, tmp_path, monkeypatch):
+    checkpoint = tmp_path / "test.pt"
+    checkpoint.touch()
+    raw, detail = (2, 3, 4), (2, 4, 4)
+    request = dict(prompt="roof", parent_glb="parent.glb", add_voxels=trellis_to_unity([raw]),
+                   edit_voxels=trellis_to_unity([detail]), artdeco_detailize=True, artdeco_checkpoint=checkpoint)
+    monkeypatch.setattr(voxel_edit, "detailize_voxels_with_artdeco", Mock(return_value={detail}))
+    render = Mock(return_value=dict(render="render.png", mask="mask.png", guide="guide.png"))
+    monkeypatch.setattr(voxel_edit, "render_edit_projection", render)
+    monkeypatch.setattr(voxel_edit, "generate_2d_candidates", Mock(return_value=[]))
+    voxel_edit.run_preview_2d(request, tmp_path, config)
+    assert render.call_args.args[2] == {detail}
+    meta = json.loads((tmp_path / "preview_meta.json").read_bytes())
+    assert meta["add_trellis"] == [list(detail)] and meta["raw_add_trellis"] == [list(raw)]
+    assert meta["artdeco_detailized"] and meta["artdeco_checkpoint"] == checkpoint.name
+
+
+def test_delete_preview(config, tmp_path, monkeypatch):
+    request = dict(parent_glb="parent.glb", edit_operation="delete", edit_voxels=[[1, 2, 3]])
+    assert server.PreviewRequest(**request).prompt == voxel_edit.DELETE_PROMPT
+    invalid = dict(request, add_voxels=[[4, 5, 6]])
+    with pytest.raises(ValueError, match="Delete operation does not accept add_voxels"):
+        server.PreviewRequest(**invalid)
+    with pytest.raises(ValueError, match="Delete operation does not accept add_voxels"):
+        voxel_edit.run_preview_2d(invalid, tmp_path, config)
+    src = Image.new("RGB", (8, 8), "red")
+    src.save(tmp_path / "src.png")
+    mask = Image.new("L", src.size)
+    mask.putpixel((2, 3), 255)
+    mask.save(tmp_path / "mask.png")
+    monkeypatch.setattr(voxel_edit, "render_edit_projection",
+                        Mock(return_value=dict(render="src.png", mask="mask.png", guide=None)))
+    factory = Mock()
+    pipe = factory.from_pretrained.return_value
+    pipe.to.return_value = pipe
+    pipe.return_value = SimpleNamespace(images=[src])
+    module(monkeypatch, "diffusers", StableDiffusionXLInpaintPipeline=factory)
+    voxel_edit.run_preview_2d(dict(request, seeds=[42]), tmp_path, config)
+    args = pipe.call_args.kwargs
+    assert args["image"].getpixel((2, 3)) == (255, 255, 255)
+    assert args["image"].getpixel((0, 0)) == (255, 0, 0)
+    assert args["strength"] == 0.98 and args["prompt"] == voxel_edit.DELETE_PROMPT
+
+
+def test_fast_vertex_colors():
+    points = torch.tensor([[0., 1., 0.], [0., 0., 1.], [0., 1., 0.1]])
+    faces = torch.tensor([[0, 1, 2]])
+    mesh = SimpleNamespace(vertices=points, faces=faces)
+    app = SimpleNamespace(get_xyz=points[:2], get_features=torch.tensor([[[2., -2., 0.]], [[-2., 0., 2.]]]))
+    post = Mock(return_value=(points.numpy(), faces.numpy()))
+    result = worker._fast_to_glb(app, mesh, postprocess_mesh=post)
+    assert post.call_args.kwargs == dict(simplify=True, simplify_ratio=0.95, fill_holes=False, verbose=False)
+    np.testing.assert_allclose(result.vertices, [[0, 0, -1], [0, 1, 0], [0, 0.1, -1]])
+    np.testing.assert_array_equal(result.visual.vertex_colors, [[255, 0, 127, 255], [0, 127, 255, 255],
+                                                               [255, 0, 127, 255]])
+    assert (worker._fast_to_glb(None, mesh).visual.vertex_colors == [180, 180, 180, 255]).all()
+
+
+def test_resident_protocol(config, tmp_path, monkeypatch):
+    from subprocess import run
+    monkeypatch.setenv("AMODAL3R_ROOT", str(tmp_path))
+    factory = Mock()
+    seeds = []
+    events = []
+    monkeypatch.setattr(worker.gc, "collect", lambda: events.append("collect"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    def reconstruct(request, folder, config, *, pipeline_cache):
+        events.append("job")
+        worker._load_pipeline(factory, "model", ("amodal3r", "model"), pipeline_cache)
+        seeds.append(torch.rand(1).item())
+        print("python progress")
+        os.write(1, b"native progress\n")
+        run([sys.executable, "-c", "print('child progress')"], check=True)
+        if request.get("fail"):
+            raise ValueError("failed job")
+        return [(1, 2, 3)]
+
+    monkeypatch.setattr(worker, "amodal", reconstruct)
+    jobs = []
+    for index in range(3):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        path = folder / "request.json"
+        path.write_text(json.dumps({"fail": index == 1}))
+        jobs.append(json.dumps(dict(kind="amodal3r", request_file=str(path))))
+    protocol = io.StringIO()
+    worker._serve_loop("amodal3r", jobs, protocol)
+    assert list(map(json.loads, protocol.getvalue().splitlines())) == [
+        {"ok": True}, {"ok": False, "error": "failed job"}, {"ok": True}]
+    factory.from_pretrained.assert_called_once_with("model")
+    assert len(set(seeds)) == 1
+    assert events == ["empty_cache", "job", "collect", "empty_cache"] * 3
+    for index in range(3):
+        log = (tmp_path / str(index) / "worker.log").read_text()
+        assert all(msg in log for msg in ("python progress", "native progress", "child progress"))
+
+
+def test_resident_device_handoff(config, monkeypatch):
+    events = []
+    trellis = Mock()
+    trellis.to.side_effect = lambda device: events.append(("trellis", device))
+    trellis.cuda.side_effect = lambda: events.append(("trellis", "cuda"))
+    sdxl = Mock()
+    sdxl.to.side_effect = lambda device: events.append(("sdxl", device))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    key = ("image", config.voxhammer_image_model)
+    cache = dict(pipelines={key: trellis}, sdxl={config.sdxl_inpaint_model: sdxl})
+    options = worker._resident_options("preview2d", {}, config, cache)
+    assert options["sdxl_cache"][config.sdxl_inpaint_model] is sdxl
+    assert events == [("trellis", "cpu"), "empty"]
+    events.clear()
+    options = worker._resident_options("voxhammer", {}, config, cache)
+    factory = Mock()
+    assert worker._load_pipeline(factory, key[1], key, options["pipeline_cache"]) is trellis
+    factory.from_pretrained.assert_not_called()
+    assert events == [("sdxl", "cpu"), "empty", ("trellis", "cuda")]
+
+
+def test_resident_pool_retries_only_transport_errors(tmp_path, monkeypatch):
+    procs = [Mock(), Mock()]
+    for proc in procs:
+        proc.poll.return_value = None
+        proc.stdin = io.StringIO()
+    procs[0].stdout = io.StringIO()
+    procs[1].stdout = io.StringIO('{"ok":true}\n{"ok":false,"error":"invalid job"}\n{"ok":true}\n')
+    spawn = Mock(side_effect=procs)
+    monkeypatch.setattr(server.subprocess, "Popen", spawn)
+    pool = server._ResidentWorkerPool()
+    path = tmp_path / "request.json"
+    args = ("voxhammer", sys.executable, tmp_path, "preview2d", path, {})
+    try:
+        pool.run(*args)
+        with pytest.raises(ValueError, match="invalid job"):
+            pool.run(*args)
+        pool.run(*args)
+        assert spawn.call_count == 2
+        assert spawn.call_args.args[0][-2:] == ["serve", "voxhammer"]
+        jobs = list(map(json.loads, procs[1].stdin.getvalue().splitlines()))
+        assert jobs == [{"kind": "preview2d", "request_file": str(path)}] * 3
+    finally:
+        pool.close()

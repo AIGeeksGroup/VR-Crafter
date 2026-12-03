@@ -1,6 +1,7 @@
 """Run a reconstruction or edit inside the selected research environment."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout, redirect_stderr
+import gc
 import hashlib
 import json
 import math
@@ -9,6 +10,7 @@ from pathlib import Path
 import random
 import shutil
 import sys
+import traceback
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -73,7 +75,17 @@ def _amodal_inputs(request):
         return source.convert("RGB"), mask.copy()
 
 
-def amodal(request, folder, config):
+def _load_pipeline(factory, model, key, cache):
+    pipeline = cache.get(key) if cache is not None else None
+    if pipeline is None:
+        pipeline = factory.from_pretrained(model)
+        if cache is not None:
+            cache[key] = pipeline
+    pipeline.cuda()
+    return pipeline
+
+
+def amodal(request, folder, config, *, pipeline_cache=None):
     import torch
     from amodal3r.pipelines import Amodal3RImageTo3DPipeline
     from amodal3r.utils.postprocessing_utils import to_glb
@@ -91,8 +103,8 @@ def amodal(request, folder, config):
     simplify = request.get("simplify", 0.92)
     if not 0 <= simplify < 1:
         raise ValueError("simplify must be in [0, 1).")
-    pipeline = Amodal3RImageTo3DPipeline.from_pretrained(config.amodal3r_model)
-    pipeline.cuda()
+    pipeline = _load_pipeline(Amodal3RImageTo3DPipeline, config.amodal3r_model,
+                              ("amodal3r", config.amodal3r_model), pipeline_cache)
     sample = pipeline.sample_sparse_structure
     native = []
 
@@ -264,7 +276,30 @@ def _edit_inputs(request):
     return request, set(map(tuple, meta["region_trellis"])), set(map(tuple, meta["add_trellis"]))
 
 
-def voxhammer(request, folder, config):
+def _fast_to_glb(app_rep, mesh, simplify=0.95, postprocess_mesh=None):
+    import numpy as np
+    import trimesh
+    from scipy.spatial import cKDTree
+
+    def array(value):
+        return value.detach().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
+
+    vertices, faces = array(mesh.vertices), array(mesh.faces)
+    if postprocess_mesh is not None:
+        vertices, faces = postprocess_mesh(vertices, faces, simplify=simplify > 0, simplify_ratio=simplify,
+                                           fill_holes=False, verbose=False)
+    colors = np.tile(np.uint8([180, 180, 180, 255]), (len(vertices), 1))
+    xyz = getattr(app_rep, "get_xyz", None)
+    features = getattr(app_rep, "get_features", None)
+    if xyz is not None and features is not None and len(xyz):
+        _, nearest = cKDTree(array(xyz)).query(vertices)
+        rgb = array(features[:, 0, :]) * 0.28209479177387814 + 0.5
+        colors[:, :3] = np.clip(rgb[nearest], 0, 1) * 255
+    vertices = vertices @ np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+    return trimesh.Trimesh(vertices, faces, vertex_colors=colors, process=False)
+
+
+def voxhammer(request, folder, config, *, fast_preview=False, pipeline_cache=None, artdeco_cache=None):
     import inference as official
     import numpy as np
     import torch
@@ -300,7 +335,13 @@ def voxhammer(request, folder, config):
     if override and not config.artdeco_checkpoint:
         raise ValueError("Set ARTDECO_CHECKPOINT for an explicit ART-DECO override.")
     if (is_text or override) and config.artdeco_checkpoint:
-        refiner = ArtDecoRefiner(config.artdeco_checkpoint, config.artdeco_threshold, config.artdeco_device)
+        key = (config.artdeco_checkpoint, config.artdeco_threshold)
+        if artdeco_cache is not None and key in artdeco_cache:
+            refiner = artdeco_cache[key].to(config.artdeco_device)
+        else:
+            refiner = ArtDecoRefiner(*key, config.artdeco_device)
+            if artdeco_cache is not None:
+                artdeco_cache[key] = refiner
     render = folder / "render"
     _prepare_render(official, request["parent_glb"], render,
                     request.get("render_cache_dir") or config.voxhammer_render_cache)
@@ -338,16 +379,27 @@ def voxhammer(request, folder, config):
         return result
 
     seed = request.get("seed", 42)
-    random.seed(seed)
-    np.random.seed(seed % 2**32)
-    torch.manual_seed(seed)
-    pipeline = Pipeline.from_pretrained(model)
-    pipeline.cuda()
+    _seed_job(seed)
+    pipeline = _load_pipeline(Pipeline, model, (mode, model), pipeline_cache)
+    if pipeline_cache is not None:
+        # Loading weights can consume RNG state on the first use of a resident model.
+        _seed_job(seed)
     with TemporaryDirectory(dir=folder) as tmp, ExitStack() as stack:
+        if request.get("fast_preview", fast_preview) is True:
+            post = edit_pipeline.postprocessing_utils
+            simplify_mesh = post.postprocess_mesh
+
+            def fast_glb(app_rep, mesh, simplify=0.95, **kwargs):
+                return _fast_to_glb(app_rep, mesh, simplify, simplify_mesh)
+
+            stack.enter_context(patch.object(post, "to_glb", fast_glb))
         stack.enter_context(patch.object(edit_pipeline, "torch", TripletTorch()))
         stack.enter_context(patch.object(edit_pipeline, "ply_to_ss_mask", region_mask))
         stack.enter_context(patch.object(edit_pipeline, "sample_sparse_structure_denoise", sparse_target))
         raw = Path(tmp) / "edited.glb"
+        grad_enabled = torch.is_grad_enabled()
+        stack.callback(torch.set_grad_enabled, grad_enabled)
+        torch.set_grad_enabled(False)
         official.run_3d_editing(
             pipeline, str(render), str(raw), str(conditioning), is_text=is_text,
             source_prompt=request["source_prompt"] if is_text else "",
@@ -360,8 +412,52 @@ def voxhammer(request, folder, config):
     return trellis_to_unity(actual)
 
 
-def run_job(kind, request, folder, config=None):
-    """Run one job per process. Upstream tools resolve helper scripts against cwd."""
+def _seed_job(seed):
+    import numpy as np
+    import torch
+
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)
+
+
+def _resident_options(kind, request, config, cache):
+    """Evict inactive weights before the handler loads or activates its models."""
+    import torch
+
+    pipelines = cache.setdefault("pipelines", {})
+    sdxl = cache.setdefault("sdxl", {})
+    artdeco = cache.setdefault("artdeco", {})
+    mode = request.get("mode", "image")
+    active_pipeline = None
+    if kind == "voxhammer":
+        active_pipeline = (mode, getattr(config, f"voxhammer_{mode}_model"))
+    elif kind == "amodal3r":
+        active_pipeline = (kind, config.amodal3r_model)
+    active_sdxl = config.sdxl_inpaint_model if kind == "preview2d" else None
+    checkpoint = config.artdeco_checkpoint
+    threshold = config.artdeco_threshold
+    if kind == "preview2d":
+        checkpoint = (request.get("artdeco_checkpoint") or checkpoint) if request.get("artdeco_detailize") else None
+        if request.get("artdeco_threshold") is not None:
+            threshold = request["artdeco_threshold"]
+    elif mode != "text" and not request.get("use_artdeco_override"):
+        checkpoint = None
+    active_refiner = (Path(checkpoint).resolve(), threshold) if checkpoint else None
+    for models, active in ((pipelines, active_pipeline), (sdxl, active_sdxl), (artdeco, active_refiner)):
+        for key, model in models.items():
+            if key != active:
+                model.to("cpu")
+    torch.cuda.empty_cache()
+    if kind == "preview2d":
+        return dict(sdxl_cache=sdxl, artdeco_cache=artdeco)
+    if kind == "voxhammer":
+        return dict(pipeline_cache=pipelines, artdeco_cache=artdeco)
+    return dict(pipeline_cache=pipelines)
+
+
+def run_job(kind, request, folder, config=None, *, model_cache=None):
+    """Scope upstream imports, relative paths and patches to this job."""
     config = config or PipelineConfig.from_env()
     handlers = {"amodal3r": (config.amodal3r_root, amodal), "voxhammer": (config.voxhammer_root, voxhammer),
                 "preview2d": (None, run_preview_2d)}
@@ -378,22 +474,95 @@ def run_job(kind, request, folder, config=None):
                    if (value := getattr(config, name))}
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, environment))
+        options = {}
+        if model_cache is not None:
+            _seed_job(request.get("seed", 42))
+            options = _resident_options(kind, request, config, model_cache)
         if kind == "preview2d":
-            return handler(request, folder, config)
+            return handler(request, folder, config, **options)
         stack.enter_context(patch.object(sys, "path", [str(root), *sys.path]))
         stack.callback(os.chdir, Path.cwd())
         os.chdir(root)
         stack.enter_context(_local_dino(config.dinov2_root))
-        coords = handler(request, folder, config)
+        coords = handler(request, folder, config, **options)
     (folder / "coords.json").write_text(json.dumps(coords), encoding="utf-8")
     return coords
 
 
+def _serve_loop(runtime, jobs, protocol):
+    model_cache = {}
+    for line in jobs:
+        try:
+            job = json.loads(line)
+            request_file = Path(job["request_file"])
+            kind = job["kind"]
+            if kind != runtime and not (runtime == "voxhammer" and kind == "preview2d"):
+                raise ValueError(f"Unexpected job kind for {runtime}.")
+            with (request_file.parent / "worker.log").open("a", encoding="utf-8") as log:
+                with redirect_stdout(log), redirect_stderr(log):
+                    try:
+                        with _native_log(log):
+                            request = json.loads(request_file.read_bytes().decode("utf-8-sig"))
+                            run_job(kind, request, request_file.parent, model_cache=model_cache)
+                    except Exception:
+                        traceback.print_exc(file=log)
+                        raise
+            result = {"ok": True}
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        finally:
+            gc.collect()
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        protocol.write(json.dumps(result) + "\n")
+        protocol.flush()
+
+
+@contextmanager
+def _native_log(log):
+    # Native extensions use CRT descriptors. Windows subprocesses inherit Win32 handles.
+    with ExitStack() as stack:
+        if os.name == "nt":
+            stack.callback(_sync_windows_std_handles)
+        for fd in (1, 2):
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            stack.callback(os.dup2, saved, fd)
+            os.dup2(log.fileno(), fd)
+        if os.name == "nt":
+            _sync_windows_std_handles()
+        yield
+
+
+def _sync_windows_std_handles():
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    set_handle = ctypes.windll.kernel32.SetStdHandle
+    set_handle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    for fd, stream in ((1, -11), (2, -12)):
+        if not set_handle(stream, msvcrt.get_osfhandle(fd)):
+            raise ctypes.WinError()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runtime", choices=("amodal3r", "voxhammer", "preview2d"))
+    parser.add_argument("runtime", choices=("amodal3r", "voxhammer", "preview2d", "serve"))
     parser.add_argument("request", type=Path)
     args = parser.parse_args()
+    if args.runtime == "serve":
+        runtime = str(args.request)
+        if runtime not in ("voxhammer", "amodal3r"):
+            parser.error("serve requires voxhammer or amodal3r")
+        # Keep the protocol pipe private, including between jobs and at interpreter shutdown.
+        with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as protocol:
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            if os.name == "nt":
+                _sync_windows_std_handles()
+            _serve_loop(runtime, sys.stdin, protocol)
+        return
     run_job(args.runtime, json.loads(args.request.read_text(encoding="utf-8-sig")), args.request.parent)
 
 
