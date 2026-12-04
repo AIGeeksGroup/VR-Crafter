@@ -1,6 +1,7 @@
 """Run a reconstruction or edit inside the selected research environment."""
 import argparse
 from contextlib import ExitStack, contextmanager, redirect_stdout, redirect_stderr
+from functools import partial
 import gc
 import hashlib
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import random
 import shutil
 import sys
+import time
 import traceback
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -294,12 +296,86 @@ def _fast_to_glb(app_rep, mesh, simplify=0.95, postprocess_mesh=None):
     if xyz is not None and features is not None and len(xyz):
         _, nearest = cKDTree(array(xyz)).query(vertices)
         rgb = array(features[:, 0, :]) * 0.28209479177387814 + 0.5
-        colors[:, :3] = np.clip(rgb[nearest], 0, 1) * 255
+        rgb = np.clip(rgb[nearest], 0, 1)
+        linear = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+        colors[:, :3] = np.rint(np.clip(linear, 0, 1) * 255).astype(np.uint8)
     vertices = vertices @ np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])
     return trimesh.Trimesh(vertices, faces, vertex_colors=colors, process=False)
 
 
-def voxhammer(request, folder, config, *, fast_preview=False, pipeline_cache=None, artdeco_cache=None):
+def _write_progress(folder, stage, progress, detail=None):
+    pending = folder / "progress.tmp"
+    pending.write_text(json.dumps(dict(stage=stage, progress=round(float(progress), 4),
+                                       detail=detail)), encoding="utf-8")
+    # A simultaneous status read may briefly deny a rename on Windows.
+    for attempt in range(6):
+        try:
+            pending.replace(folder / "progress.json")
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
+def _configurable_sample(steps, progress):
+    import numpy as np
+    import torch
+
+    @torch.no_grad()
+    def sample(self, model, stage, noise, cond, cfg_strength, latent=None, latent_mask=None,
+               kv=None, self_kv_mask=None, cross_kv_mask=None, skip_step=None, noise_init=None,
+               is_text=False):
+        times = np.linspace(1, 0, steps + 1)
+        times = (3 * times / (1 + 2 * times))[skip_step:]
+        current = noise
+        if noise_init is not None:
+            current = noise_init * (1 - times[0]) + torch.randn_like(noise) * times[0]
+        inverse = latent_mask is None
+        if inverse:
+            times = times[::-1]
+            latent, kv = {}, {}
+        phase = f"stage{stage}_{'inverse' if inverse else 'sample'}"
+        start = 0.1 + (stage - 1) * 0.4 + (0 if inverse else 0.2)
+        progress(phase, start)
+        total = len(times) - 1
+        for index, (t_curr, t_prev) in enumerate(zip(times, times[1:]), 1):
+            t_latent = t_prev if inverse else t_curr
+            if not inverse:
+                saved = latent[str(t_latent)]
+                if stage == 1:
+                    current = current * latent_mask + saved.to(current.device) * (1 - latent_mask)
+                else:
+                    def rows(coords):
+                        matches = (coords[:, None] == latent_mask[None]).all(dim=-1)
+                        return matches.float().argmax(0)
+
+                    device = current.coords.device
+                    feats = current.feats.clone()
+                    feats[rows(current.coords)] = saved.feats.to(device)[rows(saved.coords.to(device))]
+                    current = current.replace(feats)
+            current = self.sample_once(model, current, t_curr, t_prev, cond, cfg_strength,
+                                       kv, self_kv_mask, cross_kv_mask, t_latent, is_text)
+            if inverse:
+                latent[str(t_latent)] = current.cpu()
+            progress(phase, start + 0.2 * index / total, f"{index}/{total}")
+        if stage == 2 and not inverse:
+            progress("export", 0.9)
+        return current, latent, kv
+
+    return sample
+
+
+def voxhammer(request, folder, config, *, steps: int = 25, fast_preview=False, pipeline_cache=None, artdeco_cache=None):
+    steps = request.get("steps", steps)
+    if type(steps) is not int or not 1 <= steps <= 50:
+        raise ValueError("steps must be an integer from 1 to 50.")
+    guidance = request.get("voxel_guidance_mode", "2d_only")
+    skip_step = request.get("skip_step", 4 if guidance == "2d_plus_soft_init" else 0)
+    if type(skip_step) is not int or not 0 <= skip_step < steps:
+        raise ValueError("skip_step must be a nonnegative integer smaller than steps.")
+    progress = partial(_write_progress, folder)
+    progress("preparing", 0.05)
     import inference as official
     import numpy as np
     import torch
@@ -308,7 +384,6 @@ def voxhammer(request, folder, config, *, fast_preview=False, pipeline_cache=Non
     from voxhammer import edit_pipeline
 
     request, region, added = _edit_inputs(request)
-    guidance = request.get("voxel_guidance_mode", "2d_only")
     if guidance not in ("2d_only", "2d_plus_soft_init"):
         raise ValueError("Unknown voxel guidance mode.")
     soft_init = guidance == "2d_plus_soft_init" and bool(added)
@@ -385,6 +460,8 @@ def voxhammer(request, folder, config, *, fast_preview=False, pipeline_cache=Non
         # Loading weights can consume RNG state on the first use of a resident model.
         _seed_job(seed)
     with TemporaryDirectory(dir=folder) as tmp, ExitStack() as stack:
+        stack.enter_context(patch.object(edit_pipeline.InversionFlowEulerGuidanceIntervalSampler,
+                                         "sample", _configurable_sample(steps, progress)))
         if request.get("fast_preview", fast_preview) is True:
             post = edit_pipeline.postprocessing_utils
             simplify_mesh = post.postprocess_mesh
@@ -404,11 +481,12 @@ def voxhammer(request, folder, config, *, fast_preview=False, pipeline_cache=Non
             pipeline, str(render), str(raw), str(conditioning), is_text=is_text,
             source_prompt=request["source_prompt"] if is_text else "",
             target_prompt=request["target_prompt"] if is_text else "",
-            cfg=cfg, re_init=soft_init, skip_step=request.get("skip_step", 4 if soft_init else 0),
+            cfg=cfg, re_init=soft_init, skip_step=skip_step if soft_init or "skip_step" in request else 0,
         )
         if not actual:
             raise RuntimeError("VoxHammer returned no edited sparse structure.")
         export_mesh(trimesh.load(raw, force="scene", process=False), folder / "model.glb")
+        progress("export", 0.98)
     return trellis_to_unity(actual)
 
 
@@ -479,13 +557,17 @@ def run_job(kind, request, folder, config=None, *, model_cache=None):
             _seed_job(request.get("seed", 42))
             options = _resident_options(kind, request, config, model_cache)
         if kind == "preview2d":
-            return handler(request, folder, config, **options)
+            result = handler(request, folder, config, progress=partial(_write_progress, folder), **options)
+            _write_progress(folder, "done", 1)
+            return result
         stack.enter_context(patch.object(sys, "path", [str(root), *sys.path]))
         stack.callback(os.chdir, Path.cwd())
         os.chdir(root)
         stack.enter_context(_local_dino(config.dinov2_root))
         coords = handler(request, folder, config, **options)
     (folder / "coords.json").write_text(json.dumps(coords), encoding="utf-8")
+    if kind == "voxhammer":
+        _write_progress(folder, "done", 1)
     return coords
 
 

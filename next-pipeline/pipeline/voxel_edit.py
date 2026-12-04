@@ -1,5 +1,6 @@
 """Voxel selection, aligned camera projection and image-conditioned edit previews."""
 import json
+from itertools import chain
 import math
 import os
 from pathlib import Path
@@ -60,8 +61,8 @@ def choose_edit_camera(obj_bounds_min, obj_bounds_max, edit_cells_trellis,
     import numpy as np
 
     center = (np.asarray(obj_bounds_min) + np.asarray(obj_bounds_max)) * 0.5
-    cells = list(edit_cells_trellis)
-    if not cells:
+    cells = edit_cells_trellis if isinstance(edit_cells_trellis, np.ndarray) else list(edit_cells_trellis)
+    if not len(cells):
         raise ValueError("An edit camera requires a nonempty selection.")
     edit = (np.mean(cells, axis=0) + 0.5) / GRID_SIZE - 0.5
     dx, dy, dz = edit - center
@@ -78,6 +79,61 @@ def choose_edit_camera(obj_bounds_min, obj_bounds_max, edit_cells_trellis,
     return dict(azimuth_deg=float(azimuth if azimuth_override is None else azimuth_override),
                 elevation_deg=float(elevation if elevation_override is None else elevation_override),
                 target=target.tolist(), radius=2.05, lens_mm=42.0, resolution=1024)
+
+
+def choose_delete_camera(obj_bounds_min, obj_bounds_max, parent_cells_trellis,
+                         edit_cells_trellis, elevation_override=None):
+    import numpy as np
+
+    preserved = parent_cells_trellis - edit_cells_trellis
+    if not preserved:
+        return choose_edit_camera(obj_bounds_min, obj_bounds_max, edit_cells_trellis,
+                                  elevation_override=elevation_override)
+    elevation = 12.0 if elevation_override is None else elevation_override
+    sin_el, cos_el = math.sin(math.radians(elevation)), math.cos(math.radians(elevation))
+
+    def columns(cells):
+        flat = np.fromiter(chain.from_iterable(cells), dtype=np.float64, count=3 * len(cells))
+        return flat.reshape(-1, 3).T.copy()
+
+    edit = columns(edit_cells_trellis)
+    keep = columns(preserved)
+    camera = choose_edit_camera(obj_bounds_min, obj_bounds_max, edit.T)
+    # The projected grid spans at most sqrt(3) times the cube edge along
+    # either screen axis. Negative flat indices wrap within this map without
+    # aliasing because the entire projected footprint is smaller than the map.
+    width = math.ceil(math.sqrt(3) * GRID_SIZE) + 1
+
+    def components(coords):
+        x, y, z = coords
+        return x, y, z * cos_el, z * sin_el
+
+    def depths(coords, sin_az, cos_az):
+        x, y, z_up, z_depth = coords
+        radial = x * cos_az + y * sin_az
+        u = np.rint(y * cos_az - x * sin_az).astype(np.int32)
+        v = np.rint(z_up - radial * sin_el).astype(np.int32)
+        pixels = u + width * v
+        depth = np.full(width * width, -np.inf)
+        np.maximum.at(depth, pixels, radial * cos_el + z_depth)
+        return depth
+
+    scores, areas = [], []
+    edit, keep = components(edit), components(keep)
+    for azimuth in range(0, 360, 30):
+        angle = math.radians(azimuth)
+        direction = math.sin(angle), math.cos(angle)
+        front = depths(edit, *direction)
+        background = depths(keep, *direction)
+        pixels = np.isfinite(front)
+        area = np.count_nonzero(pixels)
+        clean = np.count_nonzero(pixels & (background == -np.inf))
+        visible = np.count_nonzero(pixels & (background <= front))
+        scores.append((0.65 * clean + 0.25 * visible) / area)
+        areas.append(area)
+    best = np.argmax(scores + 0.10 * np.asarray(areas) / max(areas))
+    camera.update(azimuth_deg=float(30 * best), elevation_deg=float(elevation))
+    return camera
 
 
 def voxels_to_mesh(cells_trellis, smooth_iters=0):
@@ -131,9 +187,15 @@ def _read_image(path, mode):
         return pixels.convert(mode)
 
 
+def _parent_trellis_bounds(parent):
+    import trimesh
+
+    low, high = trimesh.load(parent, force="scene", process=False).bounds
+    return [low[0], -high[2], low[1]], [high[0], -low[2], high[1]]
+
+
 def render_edit_projection(parent_glb, mask_cells_trellis, add_cells_trellis, out_dir,
                            blender_bin, camera=None, *, edit_cells_trellis=None):
-    import trimesh
     from PIL import Image
 
     if not blender_bin:
@@ -141,10 +203,10 @@ def render_edit_projection(parent_glb, mask_cells_trellis, add_cells_trellis, ou
     folder = Path(out_dir).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     parent = Path(parent_glb).resolve(strict=True)
-    low, high = trimesh.load(parent, force="scene", process=False).bounds
-    view = choose_edit_camera([low[0], -high[2], low[1]], [high[0], -low[2], high[1]],
-                              mask_cells_trellis if edit_cells_trellis is None else edit_cells_trellis)
-    view.update({k: v for k, v in (camera or {}).items() if v is not None})
+    view = {k: v for k, v in (camera or {}).items() if v is not None}
+    if not {"azimuth_deg", "elevation_deg", "target", "radius", "lens_mm", "resolution"} <= view.keys():
+        cells = mask_cells_trellis if edit_cells_trellis is None else edit_cells_trellis
+        view = {**choose_edit_camera(*_parent_trellis_bounds(parent), cells), **view}
     mask_mesh = folder / "mask_volume.glb"
     _export_y_up(voxels_to_mesh(mask_cells_trellis), mask_mesh)
     sculpt = None
@@ -256,7 +318,7 @@ def generate_2d_candidates(src_image, mask_image, out_dir, prompt, negative_prom
     return candidates
 
 
-def run_preview_2d(request, folder, config, *, sdxl_cache=None, artdeco_cache=None):
+def run_preview_2d(request, folder, config, *, sdxl_cache=None, artdeco_cache=None, progress=None):
     folder = Path(folder)
     operation = request.get("edit_operation", "replace")
     if operation not in ("replace", "delete"):
@@ -269,6 +331,8 @@ def run_preview_2d(request, folder, config, *, sdxl_cache=None, artdeco_cache=No
     region, added, mask = resolve_voxel_selection(request.get("bounds"), request.get("edit_voxels"),
                                                   request.get("add_voxels"), request.get("dilate_mask", 1))
     metadata = {}
+    if progress:
+        progress("projecting", 0.2)
     if request.get("artdeco_detailize"):
         checkpoint = request.get("artdeco_checkpoint") or config.artdeco_checkpoint
         if not added or not checkpoint or not Path(checkpoint).is_file():
@@ -286,9 +350,15 @@ def run_preview_2d(request, folder, config, *, sdxl_cache=None, artdeco_cache=No
                         artdeco_checkpoint=Path(checkpoint).name)
         added = detailize_voxels_with_artdeco(request["parent_glb"], region, added, checkpoint,
                                               threshold, device, refiner)
+    camera = dict(azimuth_deg=request.get("camera_azimuth"), elevation_deg=request.get("camera_elevation"))
+    if operation == "delete" and camera["azimuth_deg"] is None:
+        parent = _voxelize_parent_trellis(request["parent_glb"])
+        camera = choose_delete_camera(*_parent_trellis_bounds(request["parent_glb"]), parent, region,
+                                      camera["elevation_deg"])
     summary = render_edit_projection(request["parent_glb"], mask, added, folder, config.voxhammer_blender,
-                                     dict(azimuth_deg=request.get("camera_azimuth"),
-                                          elevation_deg=request.get("camera_elevation")), edit_cells_trellis=region)
+                                     camera, edit_cells_trellis=region)
+    if progress:
+        progress("inpainting", 0.5)
     options = {key: request[key] for key in ("negative_prompt", "seeds", "guidance_scale", "steps") if key in request}
     candidates = generate_2d_candidates(folder / summary["render"], folder / summary["mask"], folder, prompt,
                                         guide_image=folder / summary["guide"] if summary["guide"] else None,

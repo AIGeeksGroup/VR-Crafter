@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
+import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -176,7 +178,8 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
     grid[0, 0, 0:6, 0:6, 0:6] = 1
     cross = torch.tensor([1])
     orig_mask = Mock(return_value=(torch.ones_like(grid), None, None, cross))
-    ed = SimpleNamespace(torch=torch, ply_to_ss_mask=orig_mask,
+    ed = SimpleNamespace(torch=torch, InversionFlowEulerGuidanceIntervalSampler=type("Sampler", (), {"sample": Mock()}),
+                         ply_to_ss_mask=orig_mask,
                          ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
                          sample_sparse_structure_denoise=lambda: grid.clone())
     normal_export = Mock(side_effect=AssertionError("Unexpected texture bake"))
@@ -229,6 +232,10 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
         assert edited[0, 0, 1, 1, 1] == 1  # Interior cell outside the edit box.
         mesh = trimesh.creation.box()
         if mode == "arbitrary":
+            sampler = ed.InversionFlowEulerGuidanceIntervalSampler()
+            sampler.sample_once = Mock(return_value=torch.zeros(1))
+            sampler.sample(None, 1, torch.zeros(1), None, 5)
+            assert sampler.sample_once.call_count == 12
             mesh = ed.postprocessing_utils.to_glb(None, mesh, texture_size=1024)
             assert mesh.visual.kind == "vertex"
         mesh.export(raw)
@@ -236,7 +243,7 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
     module(monkeypatch, "inference", run_3d_editing=edit, run_3d_rendering=render, run_feature_extraction=features)
     request = dict(bounds=[61, 2, 61]*2, parent_glb=parent, **images)
     if mode == "arbitrary":
-        request["fast_preview"] = True
+        request.update(fast_preview=True, steps=12)
         del request["bounds"]
         request["edit_voxels"] = trellis_to_unity([(2, 2, 2), (3, 2, 2), (2, 2, 3)])
     if mode == "soft_preview":
@@ -258,6 +265,7 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
         request.update(mode="text", source_prompt="old", target_prompt="new")
     folder = tmp_path / "job"
     coords = worker.run_job("voxhammer", request, folder)
+    assert json.loads((folder / "progress.json").read_bytes()) == dict(stage="done", progress=1, detail=None)
     assert len(coords) == 216 - int(mode in ("text", "override"))
     if mode == "arbitrary":
         points = sys.modules["utils3d"].io.write_ply.call_args.args[1]
@@ -276,7 +284,8 @@ def test_worker_dispatch(config, tmp_path, images, monkeypatch, mode):
 def test_voxhammer_restores_grad_mode_between_jobs(config, tmp_path, images, monkeypatch, grad_enabled):
     grid = torch.zeros((1, 1, 64, 64, 64))
     grid[0, 0, 0, 0, 0] = 1
-    ed = SimpleNamespace(torch=torch, ply_to_ss_mask=Mock(),
+    ed = SimpleNamespace(torch=torch, InversionFlowEulerGuidanceIntervalSampler=type("Sampler", (), {"sample": Mock()}),
+                         ply_to_ss_mask=Mock(),
                          ply_to_coords=lambda _: torch.tensor([[2, 2, 2], [0, 0, 0]]),
                          sample_sparse_structure_denoise=lambda: grid.clone())
     module(monkeypatch, "voxhammer", edit_pipeline=ed)
@@ -537,6 +546,8 @@ def test_detailized_projection(config, tmp_path, monkeypatch):
 
 
 def test_delete_preview(config, tmp_path, monkeypatch):
+    trimesh.creation.box().export(tmp_path / "parent.glb")
+    monkeypatch.setattr(voxel_edit, "_voxelize_parent_trellis", Mock(return_value={(32, 32, 32)}))
     request = dict(parent_glb="parent.glb", edit_operation="delete", edit_voxels=[[1, 2, 3]])
     assert server.PreviewRequest(**request).prompt == voxel_edit.DELETE_PROMPT
     invalid = dict(request, add_voxels=[[4, 5, 6]])
@@ -556,14 +567,28 @@ def test_delete_preview(config, tmp_path, monkeypatch):
     pipe.to.return_value = pipe
     pipe.return_value = SimpleNamespace(images=[src])
     module(monkeypatch, "diffusers", StableDiffusionXLInpaintPipeline=factory)
-    voxel_edit.run_preview_2d(dict(request, seeds=[42]), tmp_path, config)
+    events = []
+    def progress(folder, stage, value, detail=None):
+        write(folder, stage, value, detail)
+        events.append(json.loads((folder / "progress.json").read_bytes()))
+
+    write = worker._write_progress
+    monkeypatch.setattr(worker, "_write_progress", progress)
+    worker.run_job("preview2d", dict(request, seeds=[42], camera_elevation=0), tmp_path, config)
+    view = voxel_edit.render_edit_projection.call_args.args[5]
+    assert view["elevation_deg"] == 0 and view["azimuth_deg"] in range(0, 360, 30)
+    assert [(e["stage"], e["progress"]) for e in events] == [
+        ("projecting", 0.2), ("inpainting", 0.5), ("done", 1.0)]
     args = pipe.call_args.kwargs
     assert args["image"].getpixel((2, 3)) == (255, 255, 255)
     assert args["image"].getpixel((0, 0)) == (255, 0, 0)
     assert args["strength"] == 0.98 and args["prompt"] == voxel_edit.DELETE_PROMPT
+    monkeypatch.setattr(voxel_edit, "_voxelize_parent_trellis", Mock(side_effect=AssertionError))
+    voxel_edit.run_preview_2d(dict(request, seeds=[42], camera_azimuth=37), tmp_path, config)
+    assert voxel_edit.render_edit_projection.call_args.args[5]["azimuth_deg"] == 37
 
 
-def test_fast_vertex_colors():
+def test_fast_to_glb(tmp_path):
     points = torch.tensor([[0., 1., 0.], [0., 0., 1.], [0., 1., 0.1]])
     faces = torch.tensor([[0, 1, 2]])
     mesh = SimpleNamespace(vertices=points, faces=faces)
@@ -572,9 +597,172 @@ def test_fast_vertex_colors():
     result = worker._fast_to_glb(app, mesh, postprocess_mesh=post)
     assert post.call_args.kwargs == dict(simplify=True, simplify_ratio=0.95, fill_holes=False, verbose=False)
     np.testing.assert_allclose(result.vertices, [[0, 0, -1], [0, 1, 0], [0, 0.1, -1]])
-    np.testing.assert_array_equal(result.visual.vertex_colors, [[255, 0, 127, 255], [0, 127, 255, 255],
-                                                               [255, 0, 127, 255]])
+    np.testing.assert_array_equal(result.visual.vertex_colors, [[255, 0, 55, 255], [0, 55, 255, 255],
+                                                               [255, 0, 55, 255]])
+    model = tmp_path / "fast.glb"
+    result.export(model)
+    restored = trimesh.load(model, force="mesh", process=False)
+    np.testing.assert_array_equal(restored.visual.vertex_colors, result.visual.vertex_colors)
+    app.get_features = (torch.tensor([[[0.03, 0.25, 0.75]]] * 2) - 0.5) / 0.28209479177387814
+    assert (worker._fast_to_glb(app, mesh).visual.vertex_colors == [1, 13, 133, 255]).all()
     assert (worker._fast_to_glb(None, mesh).visual.vertex_colors == [180, 180, 180, 255]).all()
+
+
+def test_delete_camera_silhouette():
+    edit = {(20, y, z) for y in range(25, 36) for z in range(25, 36)}
+    wall = {(40, y, z) for y in range(15, 46) for z in range(20, 41)}
+    bounds = ([-0.5] * 3, [0.5] * 3)
+    camera = voxel_edit.choose_delete_camera(*bounds, wall | edit, edit, 0)
+    angle = np.deg2rad(camera["azimuth_deg"])
+    def pixels(cells, angle):
+        return {(round(-x * np.sin(angle) + y * np.cos(angle)), z) for x, y, z in cells}
+    assert pixels(edit, 0) <= pixels(wall, 0)
+    assert pixels(edit, angle).isdisjoint(pixels(wall, angle))
+    assert camera["elevation_deg"] == 0
+    assert voxel_edit.choose_delete_camera(*bounds, edit, edit) == voxel_edit.choose_edit_camera(*bounds, edit)
+
+
+@pytest.mark.parametrize("options", [dict(steps=0), dict(steps=True), dict(steps=51),
+                                     dict(steps=12, skip_step=12),
+                                     dict(steps=4, voxel_guidance_mode="2d_plus_soft_init")])
+def test_edit_steps_validation(config, tmp_path, options):
+    with pytest.raises(ValueError, match="steps"):
+        worker.voxhammer(options, tmp_path, config)
+    with pytest.raises(ValueError, match="steps"):
+        server.EditRequest(bounds=[0]*6, parent_glb="parent", mode="text",
+                           source_prompt="a", target_prompt="b", **options)
+
+
+def test_soft_initialization_explicit_skip():
+    body = dict(bounds=[0]*6, parent_glb="parent", mode="text", source_prompt="a", target_prompt="b",
+                voxel_guidance_mode="2d_plus_soft_init")
+    assert server.EditRequest(**body, steps=1, skip_step=0).skip_step == 0
+    assert server.EditRequest(**body, steps=50, skip_step=49).skip_step == 49
+
+
+@pytest.mark.parametrize("stage", [1, 2])
+def test_configurable_sample_progress(tmp_path, stage):
+    class Sparse:
+        def __init__(self, coords, feats):
+            self.coords, self.feats = coords, feats
+
+        def replace(self, feats):
+            return Sparse(self.coords, feats)
+
+        def cpu(self):
+            return self
+
+    events = []
+    def progress(*args):
+        worker._write_progress(tmp_path, *args)
+        events.append(json.loads((tmp_path / "progress.json").read_bytes()))
+
+    sample = worker._configurable_sample(12, progress)
+    sampler = SimpleNamespace(sample_once=Mock(side_effect=lambda model, current, *args: current))
+    noise = torch.tensor([1., 2.])
+    mask = torch.tensor([0., 1.])
+    target = torch.zeros_like(noise)
+    kwargs = {}
+    if stage == 1:
+        kwargs.update(skip_step=3, noise_init=noise)
+    else:
+        coords = torch.tensor([[0, 1, 2, 3], [0, 4, 5, 6]])
+        noise = Sparse(coords, noise)
+        target = Sparse(coords.flip(0), target)
+        mask = coords[:1]
+    source, history, kv = sample(sampler, None, stage, noise, None, 5, **kwargs)
+    result, _, _ = sample(sampler, None, stage, target, None, 5, history, mask, kv,
+                          skip_step=kwargs.get("skip_step"), is_text=True)
+    if stage == 1:
+        assert result.tolist() == [source[0].item(), 0]
+    else:
+        assert result.feats.tolist() == [0, 1]
+    times = np.linspace(1, 0, 13)
+    expected = (3 * times / (1 + 2 * times))[kwargs.get("skip_step", 0):]
+    assert list(history) == [str(t) for t in expected[-2::-1]]
+    total = len(expected) - 1
+    calls = sampler.sample_once.call_args_list
+    assert len(calls) == 2 * total
+    np.testing.assert_allclose([call.args[2] for call in calls[total:]], expected[:-1])
+    for phase, start in (("inverse", 0.1), ("sample", 0.3)):
+        values = [e["progress"] for e in events if e["stage"] == f"stage{stage}_{phase}"]
+        np.testing.assert_allclose(values, np.linspace(start, start + 0.2, total + 1) + (stage - 1)*0.4,
+                                   atol=0.00005)
+
+
+def test_async_jobs(api, tmp_path, monkeypatch):
+    client, _ = api
+    manager = server._AsyncJobManager()
+    monkeypatch.setattr(server, "_async_jobs", manager)
+    parent = tmp_path / "parent.glb"
+    parent.touch()
+    preview = dict(parent_glb=str(parent), bounds=[0]*6, prompt="tower")
+    submit = "/jobs/voxhammer/preview"
+    assert client.post(submit, json=preview).status_code == 503
+    monkeypatch.setenv("VOXHAMMER_BLENDER", str(parent))
+    assert client.post(submit, json=dict(preview, bounds=[64]*6)).status_code == 422
+    assert client.get("/jobs/missing/status").status_code == 404
+    assert client.get(f"/jobs/{server.uuid4()}/status").status_code == 404
+    gate, started, finish = threading.Event(), threading.Event(), threading.Event()
+    for _ in range(2):
+        manager.executor.submit(gate.wait, 10)
+
+    def dispatch(kind, body, config, folder):
+        if kind == "voxhammer":
+            assert body.steps == 12
+            if body.fast_preview:
+                return dict(model_url=f"/jobs/{folder.name}/model.glb", coords=[[1, 2, 3]])
+            raise ValueError("simulated worker failure")
+        worker._write_progress(folder, "inpainting", 0.5)
+        started.set()
+        assert finish.wait(10)
+        (folder / "preview_meta.json").write_text(json.dumps(dict(parent_glb=str(parent), candidates=[{}])))
+        return dict(preview_id=folder.name)
+
+    def terminal(url):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = client.get(url).json()
+            if state["status"] in ("succeeded", "failed"):
+                return state
+            time.sleep(0.01)
+        pytest.fail("Job did not finish")
+
+    monkeypatch.setattr(server, "_dispatch", dispatch)
+    try:
+        response = client.post(submit, json=preview)
+        assert response.status_code == 202
+        ticket = response.json()
+        url = ticket["status_url"]
+        assert ticket["kind"] == "preview2d" and ticket["status"] == "queued"
+        assert client.get(url).json()["status"] == "queued"
+        gate.set()
+        assert started.wait(10)
+        live = client.get(url).json()
+        assert (live["status"], live["stage"], live["progress"]) == ("running", "inpainting", 0.5)
+        finish.set()
+        done = terminal(url)
+        assert done["result"]["preview_id"] == ticket["job_id"] and done["progress"] == 1
+        assert client.get(url).json() == done  # Finished state is read from disk.
+        edit = dict(parent_glb=str(parent), preview_id=ticket["job_id"], steps=12)
+        endpoint = "/jobs/voxhammer/edit"
+        other = tmp_path / "other.glb"
+        other.touch()
+        for change in (dict(skip_step=12), dict(candidate_index=1), dict(parent_glb=str(other)),
+                       dict(preview_id=str(server.uuid4()))):
+            assert client.post(endpoint, json=dict(edit, **change)).status_code == 422
+        response = client.post(endpoint, json=edit)
+        assert response.status_code == 202 and response.json()["kind"] == "voxhammer"
+        failed = terminal(response.json()["status_url"])
+        assert failed["status"] == "failed" and failed["result"] is None
+        assert failed["error"] == "simulated worker failure"
+        response = client.post(endpoint, json=dict(edit, fast_preview=True))
+        edited = terminal(response.json()["status_url"])
+        assert edited["status"] == "succeeded" and edited["result"]["coords"] == [[1, 2, 3]]
+    finally:
+        gate.set()
+        finish.set()
+        manager.executor.shutdown()
 
 
 def test_resident_protocol(config, tmp_path, monkeypatch):

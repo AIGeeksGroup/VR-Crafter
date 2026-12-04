@@ -1,5 +1,6 @@
 """Standalone HTTP interface to process-isolated reconstruction workers."""
 import atexit
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 import json
 import logging
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -85,7 +87,8 @@ class EditRequest(SelectionRequest):
     preview_id: UUID | None = None
     candidate_index: Annotated[int, Field(ge=0)] = 0
     voxel_guidance_mode: Literal["2d_only", "2d_plus_soft_init"] = "2d_only"
-    skip_step: Annotated[int, Field(ge=0, lt=25)] = 0
+    steps: Annotated[int, Field(strict=True, ge=1, le=50)] = 25
+    skip_step: Annotated[int, Field(ge=0)] = 0
     src_image: Path | None = None
     edit_image: Path | None = None
     mask_image: Path | None = None
@@ -97,6 +100,10 @@ class EditRequest(SelectionRequest):
 
     @model_validator(mode="after")
     def validate_edit(self):
+        skip = self.skip_step if "skip_step" in self.model_fields_set else (
+            4 if self.voxel_guidance_mode == "2d_plus_soft_init" else 0)
+        if skip >= self.steps:
+            raise ValueError("skip_step must be smaller than steps.")
         if self.mode == "image" and not self.preview_id and not all((self.src_image, self.edit_image, self.mask_image)):
             raise ValueError("Image mode requires src_image, edit_image and mask_image.")
         if self.mode == "text" and not (self.source_prompt and self.target_prompt):
@@ -188,7 +195,7 @@ _resident_pool = _ResidentWorkerPool()
 atexit.register(_resident_pool.close)
 
 
-def _dispatch(kind, body, config, folder):
+def _prepare_dispatch(kind, body, config):
     runtime = "voxhammer" if kind == "preview2d" else kind
     python = getattr(config, runtime + "_python")
     root = getattr(config, runtime + "_root")
@@ -216,6 +223,14 @@ def _dispatch(kind, body, config, folder):
             if not value.is_file():
                 raise HTTPException(422, f"{key} must identify an existing file.")
             data[key] = str(value.resolve())
+    return data
+
+
+def _dispatch(kind, body, config, folder):
+    data = _prepare_dispatch(kind, body, config)
+    runtime = "voxhammer" if kind == "preview2d" else kind
+    python = getattr(config, runtime + "_python")
+    root = getattr(config, runtime + "_root")
     request_file = folder / "request.json"
     request_file.write_text(json.dumps(data), encoding="utf-8")
     env = os.environ.copy()
@@ -261,6 +276,108 @@ def edit(body: EditRequest):
 def preview(body: PreviewRequest):
     config = PipelineConfig.from_env()
     return _dispatch("preview2d", body, config, _new_job(config))
+
+
+class _AsyncJobManager:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voxhammer")
+        self.lock = threading.Lock()
+        self.active = {}
+
+    def _save(self, folder, state):
+        with self.lock:
+            pending = folder / "status.tmp"
+            pending.write_text(json.dumps(state), encoding="utf-8")
+            pending.replace(folder / "status.json")
+            if state["finished"] is None:
+                self.active[folder] = state
+            else:
+                self.active.pop(folder, None)
+
+    def submit(self, kind, body):
+        try:
+            config = PipelineConfig.from_env()
+        except ValueError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        try:
+            _prepare_dispatch(kind, body, config)
+        except HTTPException as exc:
+            if exc.status_code == 404 and getattr(body, "preview_id", None):
+                raise HTTPException(422, "Unknown or incomplete preview.") from exc
+            raise
+        if isinstance(body, PreviewRequest) and body.artdeco_detailize:
+            if not body.add_voxels:
+                raise HTTPException(422, "ART-DECO detailization requires added voxels.")
+            checkpoint = body.artdeco_checkpoint or config.artdeco_checkpoint
+            if not checkpoint or not Path(checkpoint).is_file():
+                raise HTTPException(422 if body.artdeco_checkpoint else 503, "ART-DECO checkpoint unavailable.")
+        if isinstance(body, EditRequest) and body.use_artdeco_override:
+            if not config.artdeco_checkpoint or not config.artdeco_checkpoint.is_file():
+                raise HTTPException(503, "ART-DECO checkpoint unavailable.")
+        folder = _new_job(config)
+        queued = dict(job_id=folder.name, kind=kind, status="queued", created=time.time(),
+                      finished=None, result=None, error=None)
+        self._save(folder, queued)
+
+        def run():
+            try:
+                self._save(folder, dict(queued, status="running"))
+                result = _dispatch(kind, body, config, folder)
+            except Exception as exc:
+                logger.exception("Async job %s failed", folder.name)
+                final = dict(queued, status="failed", error=str(exc.detail if isinstance(exc, HTTPException) else exc))
+            else:
+                final = dict(queued, status="succeeded", result=result)
+            self._save(folder, dict(final, finished=time.time()))
+
+        try:
+            self.executor.submit(run)
+        except RuntimeError as exc:
+            self._save(folder, dict(queued, status="failed", finished=time.time(), error="Job queue unavailable."))
+            raise HTTPException(503, "Job queue unavailable.") from exc
+        return dict(job_id=folder.name, kind=kind, status="queued", status_url=f"/jobs/{folder.name}/status")
+
+    def status(self, folder):
+        with self.lock:
+            state = self.active.get(folder)
+            if state is None:
+                state = json.loads(_job_file(folder.parent, folder, "status.json").read_bytes())
+        state = state.copy()
+        end = state.pop("finished") or time.time()
+        state["elapsed_seconds"] = round(max(0, end - state.pop("created")), 3)
+        state.update(stage=state["status"], progress=0.0)
+        if state["status"] == "succeeded":
+            state.update(stage="done", progress=1.0)
+        elif state["status"] != "queued":
+            try:
+                live = json.loads((folder / "progress.json").read_bytes())
+            except FileNotFoundError:
+                pass
+            else:
+                state.update(stage=live["stage"], progress=live["progress"])
+        return state
+
+
+_async_jobs = _AsyncJobManager()
+
+
+@app.post("/jobs/voxhammer/preview", status_code=202)
+def submit_preview(body: PreviewRequest):
+    return _async_jobs.submit("preview2d", body)
+
+
+@app.post("/jobs/voxhammer/edit", status_code=202)
+def submit_edit(body: EditRequest):
+    return _async_jobs.submit("voxhammer", body)
+
+
+@app.get("/jobs/{job_id}/status")
+def job_status(job_id: str):
+    try:
+        key = UUID(job_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Unknown job.") from exc
+    return _async_jobs.status(PipelineConfig.from_env().work_dir / str(key))
 
 
 def _job_file(root, folder, filename):

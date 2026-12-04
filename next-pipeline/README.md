@@ -114,6 +114,31 @@ In the stage-1 guidance ablation, the default `2d_only` produced cleaner archite
 | HTTP 3 | 常驻热运行，快速预览 / Warm resident, `fast_preview=true` · `expC_artdeco_fast` | **260.17 s** · **1.13 MB** · 比冷启动快 **38%**，保留相同的 **17,608** 个体素并使用高斯 DC 顶点色 / **38%** faster than cold, identical **17,608** voxels with Gaussian DC vertex colors |
 | HTTP 1–3 | 每次任务结束后 / After each consecutive job | 显存均为 **7,244 MiB**，泄漏 **0 MiB** / **7,244 MiB** VRAM each, **0 MiB** leak |
 
+### 5. T1 v2.2: Async Progress API, Step Speedup, Auto Delete Camera, Linear Fast Preview & Unity Bridge / 异步进度队列、步数提速、删除自动切线机位、线性快览色彩与 Unity 联调
+
+**轮廓感知的删除自动机位（`choose_delete_camera`）。** 当 `edit_operation="delete"` 且未指定 `camera_azimuth` 时，算法仅用 NumPy 在 360° 范围内评估 12 个方位角，最大化待删除体素在背景前的可见面积，同时避免与保留几何重叠。背包侧面卷垫实验未手动指定角度，也未提供提示词。系统自动选取 `az=90.0°, el=12.0°`，三个种子均完整移除卷垫，包体保持完整。
+
+**Silhouette-Aware Auto Delete Camera (`choose_delete_camera`).** When `edit_operation="delete"` and `camera_azimuth` is omitted, the pure NumPy selector evaluates 12 azimuths around 360° to maximize the deleted voxels’ exposure against the background while avoiding overlap with preserved geometry. With zero manual angle and zero prompt, the backpack rolled-mat preview automatically selected `az=90.0°, el=12.0°`. All three seeds cleanly erased the attachment and left the backpack body intact.
+
+**可配置采样步数（`steps=1..50`，默认 `25`）与实时进度。** 封装 VoxHammer 采样器后，`steps=12` 将第一、第二阶段的去噪耗时各从约 59 s 降至 22 s，三层塔在五个检查视角中的质量几乎一致。任务通过原子更新的 `progress.json` 报告进度（`preparing -> stage1_inverse -> stage1_sample -> stage2_inverse -> stage2_sample -> export -> done`）。
+
+**Configurable Sampling Steps (`steps=1..50`, default `25`) & Live Progress.** The VoxHammer sampler wrapper supports `steps=12`, cutting denoising in each of Stage 1 and Stage 2 from about 59 s to 22 s while preserving virtually identical three-tier pagoda quality across five views. The job atomically updates `progress.json` through `preparing -> stage1_inverse -> stage1_sample -> stage2_inverse -> stage2_sample -> export -> done`.
+
+**线性 `COLOR_0` 快速预览修正。** 在量化为 glTF 2.0 的 `COLOR_0` 顶点色前，按 IEC 61966-2-1 将 TRELLIS 高斯 DC 颜色从 sRGB 转为线性 RGB，消除 Unity `GLTFast` 和 Blender 中预览颜色发白的问题，同时缩短导出时间并减小 GLB 文件。
+
+**Linear `COLOR_0` Fast Preview Fix.** The exporter converts TRELLIS Gaussian DC colors from sRGB to IEC 61966-2-1 linear RGB before glTF 2.0 `COLOR_0` quantization. This removes the washed-out pastel appearance in Unity `GLTFast` and Blender while reducing export time and GLB size.
+
+![Exp E: T1 v2.2 Sampling Step Speedup (25 vs 12) and Linear COLOR_0 Fast Preview Fix](docs/voxel-edit-v22-speed-color.png)
+
+![Exp D Auto-Camera: Zero-Prompt Silhouette-Aware Delete Preview](docs/voxel-edit-v22-auto-delete-cam.png)
+
+| 实验 / Experiment | 方案 / Variant | RTX 3090 实跑结果 / Verified RTX 3090 result |
+| --- | --- | --- |
+| D · 背包卷垫 / Backpack rolled mat | 自动机位，零手动角度、零提示词 / Auto-camera, zero manual angle and zero prompt | 23,816 个体素，机位选择中位耗时 / voxels, median camera selection **4.74 ms** · `az=90.0°, el=12.0°` · 异步预览 / async preview **57.37 s** · 三个种子均移除卷垫，包体完整 / clean removal with body intact across all 3 seeds |
+| E · 三层塔 / Three-tier pagoda | `steps=25` 冷启动 → `steps=12` 热运行，完整 GLB / cold → warm, full GLB | 两阶段去噪各 / denoising per stage **~59 s → 22 s** · 全流程 / total **417.58 s → 299.97 s** · `steps=12` 完整 1024px GLB，**19,277** 个体素，五视角质量几乎一致 / full 1024px GLB, **19,277** voxels, virtually identical quality across five views |
+| E · 线性顶点色 / Linear vertex color | `steps=12`，快速预览热运行 / warm fast preview | 导出 / export **~60 s → ~18 s** · GLB **2.74 MB → 1.13–1.18 MB** · 全流程 / total **289.92 s** |
+| 连续异步任务 / Consecutive async jobs | 4 次任务 / 4 jobs | 稳定显存 / steady VRAM **7,246 MiB** · 显存泄漏 / VRAM leak **0 MiB** |
+
 ## 仓库结构 / Repository Structure
 
 ```text
@@ -125,6 +150,8 @@ VR-Crafter-NextPipeline/
 │   ├── amodal3r/              QEM, render, inference, and evaluation
 │   └── voxhammer_img/         SDXL inpainting, local editing, and comparison
 ├── docs/                      Architecture diagram and benchmark sheets
+├── unity/
+│   └── NextPipelineClient.cs  独立 Unity 异步联调客户端 / Standalone Unity async bridge client (UnityWebRequest + GLTFast)
 └── tests/                     Sidecar and pipeline unit tests
 ```
 
@@ -235,6 +262,16 @@ curl -fsS "$base_url/voxhammer/edit" \
 }
 JSON
 ```
+
+### 异步任务与 Unity 联调 / Async Jobs and Unity Integration
+
+`POST /jobs/voxhammer/preview` 与 `POST /jobs/voxhammer/edit` 均返回 `202 Accepted`、`job_id` 和 `status_url`。编辑请求接受 `steps` 和 `fast_preview`。轮询 `GET /jobs/{job_id}/status` 可读取 `queued`、`running`、`succeeded` 或 `failed` 状态，以及 `stage`、`progress` 和 `elapsed_seconds`。成功后从 `result` 获取结果。
+
+`POST /jobs/voxhammer/preview` and `POST /jobs/voxhammer/edit` both return `202 Accepted` with a `job_id` and `status_url`. The edit request accepts `steps` and `fast_preview`. Poll `GET /jobs/{job_id}/status` for `queued`, `running`, `succeeded`, or `failed`, along with `stage`, `progress`, and `elapsed_seconds`. Read `result` once the job succeeds.
+
+将独立客户端复制或引用到已安装 `GLTFast` 的 Unity 工程，在场景中将组件挂到一个 GameObject 上，现有脚本无需改动。设置 `serverUrl` 为 `http://localhost:18088` 并指定 `target`。若 GPU sidecar 运行在远端，使用 SSH 本地端口转发，例如 `ssh -N -L 18088:localhost:18088 gpu-host`，其中 `gpu-host` 为 SSH 主机别名。调用 `CheckStatus` 检查连接，调用 `SubmitPreviewAsync` 获取候选图，再调用 `SubmitEditAsync`，传入同一父模型、`preview_id`、从零开始的候选索引及步数和快速预览选项。`GLTFast` 会将返回的贴图或线性顶点色 GLB 直接加载到 `target` 下。 [unity/NextPipelineClient.cs](unity/NextPipelineClient.cs)
+
+Copy or reference the standalone client in your Unity project with `GLTFast` installed, then attach it to a GameObject in the scene. Existing scripts require no edits. Set `serverUrl` to `http://localhost:18088` and assign `target`. If the GPU sidecar runs remotely, use standard SSH local port forwarding with `ssh -N -L 18088:localhost:18088 gpu-host`, where `gpu-host` is your SSH host alias. Call `CheckStatus` to verify the connection, `SubmitPreviewAsync` to get candidates, and `SubmitEditAsync` with the same parent model, the `preview_id`, the zero-based candidate index, and your sampling step and fast-preview settings. `GLTFast` loads the returned textured or linear vertex-color GLB directly under `target`. [unity/NextPipelineClient.cs](unity/NextPipelineClient.cs)
 
 ### 复现实验与运行测试 / Reproduce benchmarks and run tests
 
