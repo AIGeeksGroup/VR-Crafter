@@ -1,0 +1,50 @@
+{
+  "server_url": "http://127.0.0.1:18088",
+  "presets": [
+    {
+      "name": "Bottle",
+      "local_glb": "bottle.glb",
+      "remote_glb": "<REMOTE_SERVER_ASSETS_DIR>/bottle.glb",
+      "default_prompt": "an ornate vintage curved golden bronze pitcher handle cleanly attached to the left side of the pale teal ceramic bottle, soft matte studio lighting, pure white background",
+      "default_mode": "add",
+      "default_artdeco": false,
+      "default_soft_init": true
+    },
+    {
+      "name": "House",
+      "local_glb": "house_rev0.glb",
+      "remote_glb": "<REMOTE_SERVER_ASSETS_DIR>/house_rev0.glb",
+      "default_prompt": "traditional Japanese wooden palace pagoda roof with dark gray curved tiled eaves, matching soft studio lighting, white background",
+      "default_mode": "add",
+      "default_artdeco": true,
+      "default_soft_init": false
+    },
+    {
+      "name": "Bear",
+      "local_glb": "bear2.glb",
+      "remote_glb": "<REMOTE_SERVER_ASSETS_DIR>/bear2.glb",
+      "default_prompt": "a bright vibrant ruby crimson red velvet heart-shaped cushion pillow with deep red color held in the brown teddy bear arms, matching studio lighting, clean white background",
+      "default_mode": "add",
+      "default_artdeco": false,
+      "default_soft_init": true
+    },
+    {
+      "name": "Backpack",
+      "local_glb": "backpack.glb",
+      "remote_glb": "<REMOTE_SERVER_ASSETS_DIR>/backpack.glb",
+      "default_prompt": "",
+      "default_mode": "erase",
+      "default_artdeco": false,
+      "default_soft_init": false
+    },
+    {
+      "name": "Figurine",
+      "local_glb": "figurine.glb",
+      "remote_glb": "<REMOTE_SERVER_ASSETS_DIR>/figurine.glb",
+      "default_prompt": "a detailed vintage brown leather adventure backpack with brass buckles worn on the back of the hooded figurine, soft matte stylized texture, studio lighting, white background",
+      "default_mode": "add",
+      "default_artdeco": false,
+      "default_soft_init": false
+    }
+  ]
+}
