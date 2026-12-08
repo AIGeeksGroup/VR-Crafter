@@ -347,3 +347,11 @@ html{scroll-padding-top:84px}
 @media(max-width:1150px){.header-inner{gap:18px}.header-nav>a{padding:6px 9px;font-size:11px}.header-nav>a span{display:none}}
 @media(max-width:850px){.site-header .header-inner{height:64px}.wordmark{font-size:19px}}
 @media(max-width:650px){.site-header{padding:0}.site-header .header-inner{flex-direction:column;align-items:flex-start;height:auto;padding-block:12px;gap:8px}.header-nav{width:100%}.hero-logos{gap:20px}.hero-logos .logo-berkeley{height:20px}.hero-logos .logo-adelaide{height:24px}.hero-logos .logo-unsw{height:31px}.hero-logos .logo-anu{height:27px}html{scroll-padding-top:110px}}
+.site-closing{border-top:1px solid var(--line)}
+.hero-logos{gap:48px;margin-bottom:12px}
+.hero-logos .logo-berkeley{height:36px}
+.hero-logos .logo-adelaide{height:42px}
+.hero-logos .logo-unsw{height:58px}
+.hero-logos .logo-anu{height:46px}
+@media(max-width:850px){.hero-logos{gap:32px}.hero-logos .logo-berkeley{height:28px}.hero-logos .logo-adelaide{height:33px}.hero-logos .logo-unsw{height:40px}.hero-logos .logo-anu{height:36px}}
+@media(max-width:650px){.hero-logos{gap:22px}.hero-logos .logo-berkeley{height:22px}.hero-logos .logo-adelaide{height:26px}.hero-logos .logo-unsw{height:31px}.hero-logos .logo-anu{height:28px}}
