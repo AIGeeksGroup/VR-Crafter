@@ -1,0 +1,35 @@
+{
+  "status": "done",
+  "source": "trellis2",
+  "stage": 1,
+  "seed": 42,
+  "grid_size": 64,
+  "images": [
+    {
+      "name": "01_mug.jpg",
+      "file": "01_mug.json",
+      "voxel_count": 27316
+    },
+    {
+      "name": "02_car_bike.jpg",
+      "file": "02_car_bike.json",
+      "voxel_count": 14056
+    },
+    {
+      "name": "03_umbrella.jpg",
+      "file": "03_umbrella.json",
+      "voxel_count": 6217
+    },
+    {
+      "name": "04_christmas_tree.jpg",
+      "file": "04_christmas_tree.json",
+      "voxel_count": 7490
+    },
+    {
+      "name": "05_chair_bear.jpg",
+      "file": "05_chair_bear.json",
+      "voxel_count": 8490
+    }
+  ],
+  "total_voxels": 63569
+}

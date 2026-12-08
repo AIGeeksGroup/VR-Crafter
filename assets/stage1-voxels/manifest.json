@@ -1,0 +1,35 @@
+{
+  "status": "done",
+  "source": "trellis2",
+  "stage": 1,
+  "seed": 42,
+  "grid_size": 64,
+  "images": [
+    {
+      "name": "01_drone_pad.jpg",
+      "file": "01_drone_pad.json",
+      "voxel_count": 22354
+    },
+    {
+      "name": "02_castle_ruin.jpg",
+      "file": "02_castle_ruin.json",
+      "voxel_count": 31865
+    },
+    {
+      "name": "03_blacksmith.jpg",
+      "file": "03_blacksmith.json",
+      "voxel_count": 36035
+    },
+    {
+      "name": "04_truck.jpg",
+      "file": "04_truck.json",
+      "voxel_count": 17052
+    },
+    {
+      "name": "05_log_cabin.jpg",
+      "file": "05_log_cabin.json",
+      "voxel_count": 27625
+    }
+  ],
+  "total_voxels": 134931
+}
