@@ -355,10 +355,14 @@ html{scroll-padding-top:84px}
 .hero-logos .logo-anu{height:35px}
 @media(max-width:850px){.hero-logos{gap:28px}.hero-logos .logo-berkeley{height:23px}.hero-logos .logo-adelaide{height:27px}.hero-logos .logo-unsw{height:36px}.hero-logos .logo-anu{height:29px}}
 @media(max-width:650px){.hero-logos{gap:20px}.hero-logos .logo-berkeley{height:19px}.hero-logos .logo-adelaide{height:22px}.hero-logos .logo-unsw{height:29px}.hero-logos .logo-anu{height:24px}}
-.site-closing{display:flex;flex-direction:column;align-items:center;gap:14px;padding-block:72px 64px;text-align:center;position:relative}
-.closing-brand{display:flex;align-items:center;gap:16px;font-family:var(--font-display);font-weight:600;font-size:clamp(40px,4.6vw,60px);letter-spacing:-2px;color:var(--text)}
-.closing-cube{display:grid;place-items:center;color:var(--purple)}
-.closing-cube .icon{width:clamp(44px,5vw,64px);height:clamp(44px,5vw,64px);stroke-width:1.2}
-.closing-tagline{font-family:var(--font-display);font-size:clamp(17px,1.8vw,22px);letter-spacing:-.4px;color:#95859f}
-.closing-tagline span{color:#cdb4e5}
-.closing-top{margin-top:10px;font-size:11px;color:#9f86b4}
+.site-closing{display:flex;justify-content:center;padding-block:64px 72px}
+.footer-logos{display:flex;align-items:center;justify-content:center;gap:64px;flex-wrap:wrap}
+.footer-logos a{display:flex;align-items:center;opacity:.8;transition:opacity .2s}
+.footer-logos a:hover{opacity:1}
+.footer-logos img{width:auto;object-fit:contain}
+.footer-logos .logo-berkeley{height:44px}
+.footer-logos .logo-adelaide{height:52px}
+.footer-logos .logo-unsw{height:72px}
+.footer-logos .logo-anu{height:57px}
+@media(max-width:850px){.footer-logos{gap:40px}.footer-logos .logo-berkeley{height:32px}.footer-logos .logo-adelaide{height:38px}.footer-logos .logo-unsw{height:52px}.footer-logos .logo-anu{height:42px}}
+@media(max-width:650px){.footer-logos{gap:28px}.footer-logos .logo-berkeley{height:24px}.footer-logos .logo-adelaide{height:28px}.footer-logos .logo-unsw{height:38px}.footer-logos .logo-anu{height:31px}}
