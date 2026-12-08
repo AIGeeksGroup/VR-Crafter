@@ -325,3 +325,25 @@ h3{font-family:var(--font-display);font-size:17px;line-height:1.4;font-weight:50
 @media(max-width:1150px){.mv-row{height:auto}.mv-row .mv-grid{grid-template-columns:repeat(2,1fr);grid-auto-rows:260px}.mv-row .mv-cell:nth-child(2n+1):not(:first-child){border-left:0;border-top:1px solid #b98ff133}.mv-row .mv-cell:nth-child(2n+1):not(:first-child)+.mv-cell{border-top:1px solid #b98ff133}.mv-pair{height:540px}}
 @media(max-width:850px){.mv-pair{height:auto}.mv-pair .mv-grid{grid-template-columns:1fr;grid-auto-rows:340px}.mv-pair .mv-cell+.mv-cell{border-left:0;border-top:1px solid #b98ff133}.mv-pair .viewer-input{width:min(60%,240px)}}
 @media(max-width:650px){.mv-row .mv-grid{grid-auto-rows:200px}.mv-label small{font-size:9px}}
+/* Sticky header with section buttons; logos moved into the hero */
+.site-header{position:sticky;top:0;z-index:20;display:block;height:auto;min-height:0;padding:0;background:#0b0912e8;backdrop-filter:blur(18px);border-bottom:1px solid var(--line)}
+.header-inner{display:flex;align-items:center;justify-content:space-between;gap:28px;height:72px}
+.header-nav{display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none}
+.header-nav::-webkit-scrollbar{display:none}
+.header-nav>a{display:flex;align-items:center;gap:6px;padding:7px 12px;border-radius:999px;border:1px solid transparent;font-size:11.5px;color:#a096ad;white-space:nowrap;transition:background .2s,border-color .2s,color .2s}
+.header-nav>a span{font-size:9px;color:#6d5c7f;font-family:var(--font-display)}
+.header-nav>a:hover{color:var(--text);border-color:#a371d544}
+.header-nav>a.active{color:#f0e6fb;background:#2a1d40;border-color:#b98ff166}
+.header-nav>a.active span{color:var(--purple-bright)}
+html{scroll-padding-top:84px}
+.hero-logos{display:flex;align-items:center;justify-content:center;gap:34px;flex-wrap:wrap;margin-bottom:6px}
+.hero-logos a{display:flex;align-items:center;opacity:.85;transition:opacity .2s}
+.hero-logos a:hover{opacity:1}
+.hero-logos img{width:auto;object-fit:contain}
+.hero-logos .logo-berkeley{height:26px}
+.hero-logos .logo-adelaide{height:30px}
+.hero-logos .logo-unsw{height:34px}
+.hero-logos .logo-anu{height:34px}
+@media(max-width:1150px){.header-inner{gap:18px}.header-nav>a{padding:6px 9px;font-size:11px}.header-nav>a span{display:none}}
+@media(max-width:850px){.site-header .header-inner{height:64px}.wordmark{font-size:19px}}
+@media(max-width:650px){.site-header{padding:0}.site-header .header-inner{flex-direction:column;align-items:flex-start;height:auto;padding-block:12px;gap:8px}.header-nav{width:100%}.hero-logos{gap:20px}.hero-logos .logo-berkeley{height:20px}.hero-logos .logo-adelaide{height:24px}.hero-logos .logo-unsw,.hero-logos .logo-anu{height:27px}html{scroll-padding-top:110px}}

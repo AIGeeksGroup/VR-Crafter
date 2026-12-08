@@ -29,22 +29,33 @@
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
   </svg>
 
-  <header class="site-header container">
-    <a class="wordmark" href="#top" aria-label="VR-Crafter home">
-      <span class="brand-icon"><svg class="icon"><use href="#i-cube"/></svg></span>
-      <span>VR-Crafter<span class="brand-dot">.</span></span>
-    </a>
-    <div class="affiliations" aria-label="Universities">
-      <a href="https://www.berkeley.edu/" target="_blank" rel="noopener noreferrer" aria-label="UC Berkeley (opens in new tab)"><img class="berkeley-logo" src="assets/logos/berkeley.svg" width="225" height="42" alt="UC Berkeley"></a>
-      <a href="https://adelaideuni.edu.au/" target="_blank" rel="noopener noreferrer" aria-label="Adelaide University (opens in new tab)"><img class="adelaide-logo" src="assets/logos/adelaide-white.svg" width="800" height="191" alt="Adelaide University"></a>
-      <a href="https://www.unsw.edu.au/" target="_blank" rel="noopener noreferrer" aria-label="UNSW Sydney (opens in new tab)"><img class="unsw-logo" src="assets/logos/unsw.png" width="330" height="140" alt="UNSW Sydney"></a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="wordmark" href="#top" aria-label="VR-Crafter home">
+        <span class="brand-icon"><svg class="icon"><use href="#i-cube"/></svg></span>
+        <span>VR-Crafter<span class="brand-dot">.</span></span>
+      </a>
+      <nav class="header-nav" aria-label="Page sections">
+        <a class="active" href="#demo" aria-current="location"><span>01</span> Demo</a>
+        <a href="#viewer"><span>02</span> Local edit</a>
+        <a href="#voxels"><span>03</span> Image → voxels</a>
+        <a href="#overview"><span>04</span> The idea</a>
+        <a href="#desktop"><span>05</span> Beyond the screen</a>
+        <a href="#prototype"><span>06</span> The creative loop</a>
+        <a href="#perspectives"><span>07</span> Two perspectives</a>
+      </nav>
     </div>
   </header>
 
   <main id="top">
     <section class="hero hero-centered container" aria-labelledby="project-title">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="status-dot"></span> A NEW DIMENSION OF CREATION <span class="status-dot"></span></div>
+        <div class="hero-logos" aria-label="Universities">
+          <a href="https://www.berkeley.edu/" target="_blank" rel="noopener noreferrer" aria-label="UC Berkeley (opens in new tab)"><img class="logo-berkeley" src="assets/logos/berkeley.svg" width="225" height="42" alt="UC Berkeley"></a>
+          <a href="https://adelaideuni.edu.au/" target="_blank" rel="noopener noreferrer" aria-label="Adelaide University (opens in new tab)"><img class="logo-adelaide" src="assets/logos/adelaide-white.svg" width="800" height="191" alt="Adelaide University"></a>
+          <a href="https://www.unsw.edu.au/" target="_blank" rel="noopener noreferrer" aria-label="UNSW Sydney (opens in new tab)"><img class="logo-unsw" src="assets/logos/unsw.png" width="330" height="140" alt="UNSW Sydney"></a>
+          <a href="https://www.anu.edu.au/" target="_blank" rel="noopener noreferrer" aria-label="Australian National University (opens in new tab)"><img class="logo-anu" src="assets/logos/anu-white.svg" width="175" height="60" alt="Australian National University"></a>
+        </div>
         <h1 id="project-title"><span class="hero-name">VR-Crafter</span><span class="hero-title">An Artistic 3D Editing Workflow in <span class="title-accent">Virtual Reality</span></span></h1>
         <p class="hero-summary">Bring your imagination into space. Generate, reach in, refine, and create again.</p>
         <div class="hero-actions">
@@ -54,20 +65,6 @@
         </div>
       </div>
     </section>
-
-    <nav class="chapter-nav" aria-label="Page sections">
-      <div class="container chapter-inner">
-        <a class="active" href="#demo" aria-current="location"><span>01</span> Demo</a>
-        <a href="#viewer"><span>02</span> Local edit</a>
-        <a href="#voxels"><span>03</span> Image → voxels</a>
-        <a href="#overview"><span>04</span> The idea</a>
-        <a href="#desktop"><span>05</span> Beyond the screen</a>
-        <a href="#prototype"><span>06</span> The creative loop</a>
-        <a href="#perspectives"><span>07</span> Two perspectives</a>
-        <span class="nav-note"><span class="status-dot"></span> RESEARCH IN PROGRESS</span>
-      </div>
-    </nav>
-
         <section class="section container" id="demo" aria-labelledby="demo-title">
       <div class="section-heading"><div><div class="eyebrow section-kicker">01 / DEMO</div><h2 id="demo-title">VR-Crafter in action.<br><span class="muted-heading">Generate, edit, regenerate.</span></h2></div><p class="heading-description">Two full demonstrations recorded with VR-Crafter, played at 4× speed by default (switch to 1×, 2× or 8× above each video). Each video follows one asset from its input image through spatial editing in the headset to the regenerated result.</p></div>
       <div class="demo-grid">

@@ -59,7 +59,7 @@
     });
   });
 
-  const navLinks = [...document.querySelectorAll('.chapter-inner > a')];
+  const navLinks = [...document.querySelectorAll('.header-nav > a')];
   const sections = navLinks.map((link) => document.querySelector(link.getAttribute('href')));
   let scrollPending = false;
   function updateSection() {
