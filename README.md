@@ -1,1 +1,1 @@
-# VR-Crafter: Artistic 3D Generation Workflow with Virtual Reality
+# VR-Crafter: An Artistic 3D Editing Workflow in Virtual Reality
