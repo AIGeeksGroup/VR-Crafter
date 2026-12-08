@@ -348,10 +348,17 @@ html{scroll-padding-top:84px}
 @media(max-width:850px){.site-header .header-inner{height:64px}.wordmark{font-size:19px}}
 @media(max-width:650px){.site-header{padding:0}.site-header .header-inner{flex-direction:column;align-items:flex-start;height:auto;padding-block:12px;gap:8px}.header-nav{width:100%}.hero-logos{gap:20px}.hero-logos .logo-berkeley{height:20px}.hero-logos .logo-adelaide{height:24px}.hero-logos .logo-unsw{height:31px}.hero-logos .logo-anu{height:27px}html{scroll-padding-top:110px}}
 .site-closing{border-top:1px solid var(--line)}
-.hero-logos{gap:48px;margin-bottom:12px}
-.hero-logos .logo-berkeley{height:36px}
-.hero-logos .logo-adelaide{height:42px}
-.hero-logos .logo-unsw{height:58px}
-.hero-logos .logo-anu{height:46px}
-@media(max-width:850px){.hero-logos{gap:32px}.hero-logos .logo-berkeley{height:28px}.hero-logos .logo-adelaide{height:33px}.hero-logos .logo-unsw{height:40px}.hero-logos .logo-anu{height:36px}}
-@media(max-width:650px){.hero-logos{gap:22px}.hero-logos .logo-berkeley{height:22px}.hero-logos .logo-adelaide{height:26px}.hero-logos .logo-unsw{height:31px}.hero-logos .logo-anu{height:28px}}
+.hero-logos{gap:38px;margin-bottom:10px}
+.hero-logos .logo-berkeley{height:27px}
+.hero-logos .logo-adelaide{height:32px}
+.hero-logos .logo-unsw{height:44px}
+.hero-logos .logo-anu{height:35px}
+@media(max-width:850px){.hero-logos{gap:28px}.hero-logos .logo-berkeley{height:23px}.hero-logos .logo-adelaide{height:27px}.hero-logos .logo-unsw{height:36px}.hero-logos .logo-anu{height:29px}}
+@media(max-width:650px){.hero-logos{gap:20px}.hero-logos .logo-berkeley{height:19px}.hero-logos .logo-adelaide{height:22px}.hero-logos .logo-unsw{height:29px}.hero-logos .logo-anu{height:24px}}
+.site-closing{display:flex;flex-direction:column;align-items:center;gap:14px;padding-block:72px 64px;text-align:center;position:relative}
+.closing-brand{display:flex;align-items:center;gap:16px;font-family:var(--font-display);font-weight:600;font-size:clamp(40px,4.6vw,60px);letter-spacing:-2px;color:var(--text)}
+.closing-cube{display:grid;place-items:center;color:var(--purple)}
+.closing-cube .icon{width:clamp(44px,5vw,64px);height:clamp(44px,5vw,64px);stroke-width:1.2}
+.closing-tagline{font-family:var(--font-display);font-size:clamp(17px,1.8vw,22px);letter-spacing:-.4px;color:#95859f}
+.closing-tagline span{color:#cdb4e5}
+.closing-top{margin-top:10px;font-size:11px;color:#9f86b4}
