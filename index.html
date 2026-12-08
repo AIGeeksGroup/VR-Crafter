@@ -68,32 +68,32 @@
     </nav>
 
         <section class="section container" id="demo" aria-labelledby="demo-title">
-      <div class="section-heading"><div><div class="eyebrow section-kicker">01 / DEMO</div><h2 id="demo-title">VR-Crafter in action.<br><span class="muted-heading">Generate, edit, regenerate.</span></h2></div><p class="heading-description">Two full demonstrations recorded with VR-Crafter, played at 8× speed. Each video follows one asset from its input image through spatial editing in the headset to the regenerated result.</p></div>
+      <div class="section-heading"><div><div class="eyebrow section-kicker">01 / DEMO</div><h2 id="demo-title">VR-Crafter in action.<br><span class="muted-heading">Generate, edit, regenerate.</span></h2></div><p class="heading-description">Two full demonstrations recorded with VR-Crafter, played at 4× speed by default (switch to 1×, 2× or 8× above each video). Each video follows one asset from its input image through spatial editing in the headset to the regenerated result.</p></div>
       <div class="demo-grid">
         <figure class="demo-player">
-          <div class="video-topline"><span><svg class="icon"><use href="#i-vr"/></svg> 01 / HOUSE DEMO</span><span class="speed-tag">8× SPEED · 01:16</span></div>
-          <video class="demo-video" controls autoplay muted loop playsinline preload="metadata" aria-label="VR-Crafter house demonstration video, played at 8x speed"><source src="video/VR-Crafter_Demo_Videos_1080p/House_Demo_Rounded_1080p.mp4" type="video/mp4">Your browser does not support embedded video.</video>
+          <div class="video-topline"><span><svg class="icon"><use href="#i-vr"/></svg> 01 / HOUSE DEMO</span><span class="speed-ctl"><span class="speed-dur">01:16</span><span class="speed-group" role="group" aria-label="Playback speed"><button data-rate="1" aria-pressed="false">1×</button><button data-rate="2" aria-pressed="false">2×</button><button data-rate="4" aria-pressed="true">4×</button><button data-rate="8" aria-pressed="false">8×</button></span></span></div>
+          <video class="demo-video" controls autoplay muted loop playsinline preload="metadata" aria-label="VR-Crafter house demonstration video, played at 4x speed by default"><source src="video/VR-Crafter_Demo_Videos_1080p/House_Demo_Rounded_1080p.mp4" type="video/mp4">Your browser does not support embedded video.</video>
         </figure>
         <figure class="demo-player">
-          <div class="video-topline"><span><svg class="icon"><use href="#i-vr"/></svg> 02 / UMBRELLA DEMO</span><span class="speed-tag">8× SPEED · 01:49</span></div>
-          <video class="demo-video" controls autoplay muted loop playsinline preload="metadata" aria-label="VR-Crafter umbrella demonstration video, played at 8x speed"><source src="video/VR-Crafter_Demo_Videos_1080p/Umbrella_Demo_Rounded_1080p.mp4" type="video/mp4">Your browser does not support embedded video.</video>
+          <div class="video-topline"><span><svg class="icon"><use href="#i-vr"/></svg> 02 / UMBRELLA DEMO</span><span class="speed-ctl"><span class="speed-dur">01:49</span><span class="speed-group" role="group" aria-label="Playback speed"><button data-rate="1" aria-pressed="false">1×</button><button data-rate="2" aria-pressed="false">2×</button><button data-rate="4" aria-pressed="true">4×</button><button data-rate="8" aria-pressed="false">8×</button></span></span></div>
+          <video class="demo-video" controls autoplay muted loop playsinline preload="metadata" aria-label="VR-Crafter umbrella demonstration video, played at 4x speed by default"><source src="video/VR-Crafter_Demo_Videos_1080p/Umbrella_Demo_Rounded_1080p.mp4" type="video/mp4">Your browser does not support embedded video.</video>
         </figure>
       </div>
     </section>
 
     <section class="section section-tinted" id="viewer" aria-labelledby="viewer-title">
       <div class="container">
-        <div class="section-heading"><div><div class="eyebrow section-kicker">02 / 3D RESULTS</div><h2 id="viewer-title">Turn it around.<br><span class="muted-heading">Look at every side.</span></h2></div><p class="heading-description">Drag to orbit and scroll to zoom. The house meshes show a local roof edit before and after, each with its 64³ surface voxels. The voxel sets are the structures that VR-Crafter edits, generated from a single image.</p></div>
+        <div class="section-heading"><div><div class="eyebrow section-kicker">02 / 3D RESULTS</div><h2 id="viewer-title">Turn it around.<br><span class="muted-heading">Look at every side.</span></h2></div><p class="heading-description">Drag to orbit and scroll to zoom. Each view puts the textured mesh or input image next to its 64³ voxels. The house shows a local roof edit before and after. The voxel sets are the structures that VR-Crafter edits, generated from a single image.</p></div>
         <div class="viewer-layout">
           <div class="viewer-stage">
-            <canvas id="viewer-canvas" aria-label="Interactive 3D viewer. Drag to rotate, scroll to zoom."></canvas>
-            <div class="viewer-hud viewer-hud-top"><span id="viewer-title-label">House · original</span><span id="viewer-meta"></span></div>
-            <div class="viewer-input" id="viewer-input" hidden><img id="viewer-input-img" alt=""><span>Input image</span></div>
+            <canvas id="viewer-canvas" aria-label="Interactive 3D viewer with two synchronized panes. Drag to rotate, scroll to zoom."></canvas>
+            <div class="viewer-divider" aria-hidden="true"></div>
+            <div class="viewer-hud viewer-hud-top"><span id="viewer-title-label">House · original</span></div>
+            <div class="pane-label pane-left"><span id="viewer-left-label">TEXTURED MESH</span><small id="viewer-left-meta"></small></div>
+            <div class="pane-label pane-right"><span>VOXELS</span><small id="viewer-right-meta"></small></div>
+            <div class="viewer-input" id="viewer-input" hidden><img id="viewer-input-img" alt=""></div>
             <div class="viewer-loading" id="viewer-loading"><span class="spinner"></span> Loading…</div>
-            <div class="viewer-hud viewer-hud-bottom">
-              <div class="viewer-modes" id="viewer-modes" role="group" aria-label="Display mode"><button data-mode="mesh" aria-pressed="true">Mesh</button><button data-mode="voxels" aria-pressed="false">Voxels</button></div>
-              <button id="viewer-spin" class="viewer-spin" aria-pressed="true">Pause rotation Ⅱ</button>
-            </div>
+            <div class="viewer-hud viewer-hud-bottom"><span class="drag-note">Drag either side · both views rotate together</span><button id="viewer-spin" class="viewer-spin" aria-pressed="true">Pause rotation Ⅱ</button></div>
           </div>
           <div class="viewer-panel" id="viewer-panel">
             <div class="viewer-group-title">LOCAL EDIT · GLB</div>

@@ -78,10 +78,18 @@
     if (!scrollPending) { scrollPending = true; requestAnimationFrame(updateSection); }
   }, { passive: true });
   updateSection();
-  // Demo videos play at 8x; reapply after any reload or source change.
-  document.querySelectorAll('.demo-video').forEach((video) => {
-    const fast = () => { video.defaultPlaybackRate = 8; video.playbackRate = 8; };
-    fast();
-    ['loadedmetadata', 'play'].forEach((type) => video.addEventListener(type, fast));
+  // Demo videos default to 4x; each card has a 1x / 2x / 4x / 8x switch.
+  document.querySelectorAll('.demo-player').forEach((card) => {
+    const video = card.querySelector('video');
+    const buttons = [...card.querySelectorAll('.speed-group button')];
+    let rate = 4;
+    const apply = () => { video.defaultPlaybackRate = rate; video.playbackRate = rate; };
+    apply();
+    ['loadedmetadata', 'play'].forEach((type) => video.addEventListener(type, apply));
+    buttons.forEach((b) => b.addEventListener('click', () => {
+      rate = Number(b.dataset.rate);
+      buttons.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+      apply();
+    }));
   });
 })();

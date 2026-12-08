@@ -1,4 +1,5 @@
-// Interactive turntable viewer for the VR-Crafter meshes (GLB) and stage-1 voxel sets (JSON).
+// Side-by-side turntable viewer: textured mesh (or input image) on the left, voxels on the right.
+// Both panes share one camera, so dragging either side rotates them together.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -16,17 +17,28 @@ const VOXSETS = [
   ['stage1-voxels', '04_truck', 'Truck'], ['stage1-voxels', '05_log_cabin', 'Log cabin'],
 ].map(([dir, file, name]) => ({ id: file + dir, name, json: `assets/${dir}/voxels/${file}.json`, input: `assets/${dir}/inputs/${file}.jpg` }));
 
-const canvas = document.getElementById('viewer-canvas');
-const stage = canvas.parentElement;
 const $ = (id) => document.getElementById(id);
-const titleEl = $('viewer-title-label'), metaEl = $('viewer-meta'), loadingEl = $('viewer-loading');
-const inputBox = $('viewer-input'), inputImg = $('viewer-input-img'), modesEl = $('viewer-modes'), spinBtn = $('viewer-spin');
+const canvas = $('viewer-canvas');
+const stage = canvas.parentElement;
+const titleEl = $('viewer-title-label'), loadingEl = $('viewer-loading'), spinBtn = $('viewer-spin');
+const leftLabel = $('viewer-left-label'), leftMeta = $('viewer-left-meta'), rightMeta = $('viewer-right-meta');
+const inputBox = $('viewer-input'), inputImg = $('viewer-input-img');
 
-let floor, renderer, scene, camera, controls, current = null, mode = 'mesh', spinning = true, visible = false, started = false, token = 0;
+let renderer, camera, controls, current = null, spinning = true, visible = false, started = false, token = 0, vertical = false;
+const panes = { left: null, right: null };
 const cache = new Map();
 const loader = new GLTFLoader();
-const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-if (reduceMotion) spinning = false;
+if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) spinning = false;
+
+function makeScene() {
+  const scene = new THREE.Scene();
+  scene.add(new THREE.HemisphereLight(0xf3ecff, 0x2a2238, 1.6));
+  const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(2.5, 4, 3); scene.add(key);
+  const rim = new THREE.DirectionalLight(0xc6a2ff, 1.1); rim.position.set(-3, 1.5, -2.5); scene.add(rim);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(0.62, 64), new THREE.MeshBasicMaterial({ color: 0x9a6cd0, transparent: true, opacity: 0.1 }));
+  floor.rotation.x = -Math.PI / 2; floor.position.y = -0.5; scene.add(floor);
+  return { scene, floor, obj: null };
+}
 
 function init() {
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
@@ -34,35 +46,42 @@ function init() {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
-  scene = new THREE.Scene();
+  renderer.setScissorTest(true);
+  panes.left = makeScene();
+  panes.right = makeScene();
   camera = new THREE.PerspectiveCamera(32, 1, 0.01, 50);
-  camera.position.set(1.55, 0.95, 1.85);
+  camera.position.set(2.0, 1.2, 2.4);
   controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 0.8;
-  controls.maxDistance = 5;
+  controls.maxDistance = 6;
   controls.autoRotate = spinning;
   controls.autoRotateSpeed = 1.6;
-  controls.target.set(0, 0, 0);
-  scene.add(new THREE.HemisphereLight(0xf3ecff, 0x2a2238, 1.6));
-  const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(2.5, 4, 3); scene.add(key);
-  const rim = new THREE.DirectionalLight(0xc6a2ff, 1.1); rim.position.set(-3, 1.5, -2.5); scene.add(rim);
-  floor = new THREE.Mesh(new THREE.CircleGeometry(0.62, 64), new THREE.MeshBasicMaterial({ color: 0x9a6cd0, transparent: true, opacity: 0.1 }));
-  floor.rotation.x = -Math.PI / 2; floor.position.y = -0.5; scene.add(floor);
   new ResizeObserver(resize).observe(stage);
   resize();
   renderer.setAnimationLoop(() => {
     if (!visible) return;
     controls.update();
-    renderer.render(scene, camera);
+    const { width: w, height: h } = stage.getBoundingClientRect();
+    const halves = vertical
+      ? [[panes.left, 0, h / 2, w, h / 2], [panes.right, 0, 0, w, h / 2]]
+      : [[panes.left, 0, 0, w / 2, h], [panes.right, w / 2, 0, w / 2, h]];
+    renderer.clear();
+    for (const [pane, x, y, pw, ph] of halves) {
+      renderer.setViewport(x, y, pw, ph);
+      renderer.setScissor(x, y, pw, ph);
+      renderer.render(pane.scene, camera);
+    }
   });
 }
 
 function resize() {
   const { width, height } = stage.getBoundingClientRect();
+  vertical = width < height * 1.15;
+  stage.classList.toggle('split-v', vertical);
   renderer.setSize(width, height, false);
-  camera.aspect = width / Math.max(height, 1);
+  camera.aspect = vertical ? width / Math.max(height / 2, 1) : width / 2 / Math.max(height, 1);
   camera.updateProjectionMatrix();
 }
 
@@ -81,22 +100,19 @@ function normalize(obj) {
 
 function loadGLB(url, voxel) {
   return new Promise((resolve, reject) => loader.load(url, (gltf) => {
-    const root = gltf.scene;
-    root.traverse((o) => {
+    gltf.scene.traverse((o) => {
       if (!o.isMesh) return;
       if (voxel) o.material = new THREE.MeshStandardMaterial({ color: 0xd9cdee, roughness: 0.75, metalness: 0, flatShading: true });
-      else if (o.material) { o.material.side = THREE.DoubleSide; }
+      else if (o.material) o.material.side = THREE.DoubleSide;
     });
-    resolve(normalize(root));
+    resolve(normalize(gltf.scene));
   }, undefined, reject));
 }
 
 async function loadVoxelJSON(url) {
   const data = await (await fetch(url)).json();
-  const vox = data.voxels, n = vox.length, g = data.grid_size || 64;
-  const geo = new THREE.BoxGeometry(0.9, 0.9, 0.9);
-  const mat = new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0 });
-  const mesh = new THREE.InstancedMesh(geo, mat, n);
+  const vox = data.voxels, g = data.grid_size || 64;
+  const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0 }), vox.length);
   const m = new THREE.Matrix4(), c = new THREE.Color();
   let ymin = g, ymax = 0;
   for (const v of vox) { ymin = Math.min(ymin, v.y); ymax = Math.max(ymax, v.y); }
@@ -112,12 +128,23 @@ async function loadVoxelJSON(url) {
   mesh.instanceColor.needsUpdate = true;
   mesh.computeBoundingBox();
   mesh.computeBoundingSphere();
-  return { obj: normalize(mesh), count: n };
+  const obj = normalize(mesh);
+  obj.userData.count = vox.length;
+  return obj;
 }
 
-async function getAsset(key, fn) {
+function getAsset(key, fn) {
   if (!cache.has(key)) cache.set(key, fn().catch((e) => { cache.delete(key); throw e; }));
   return cache.get(key);
+}
+
+function place(pane, obj) {
+  if (pane.obj) pane.scene.remove(pane.obj);
+  pane.obj = obj;
+  pane.floor.visible = !!obj;
+  if (!obj) return;
+  pane.scene.add(obj);
+  pane.floor.position.y = -obj.userData.halfHeight - 0.01;
 }
 
 async function show(item) {
@@ -125,29 +152,24 @@ async function show(item) {
   current = item;
   document.querySelectorAll('.viewer-item').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === item.id)));
   const isMesh = !!item.mesh;
-  modesEl.hidden = !isMesh;
+  titleEl.textContent = isMesh ? item.name : `${item.name} · image → voxels`;
+  leftLabel.textContent = isMesh ? 'TEXTURED MESH' : 'INPUT IMAGE';
+  leftMeta.textContent = isMesh ? item.note : 'Single image';
   inputBox.hidden = isMesh;
   if (!isMesh) { inputImg.src = item.input; inputImg.alt = `Input image for ${item.name}`; }
-  titleEl.textContent = isMesh ? item.name : `${item.name} · stage-1 voxels`;
   loadingEl.hidden = false;
   try {
-    let obj, count;
-    if (isMesh) {
-      const voxel = mode === 'voxels';
-      obj = await getAsset(item.id + mode, () => loadGLB(voxel ? item.vox : item.mesh, voxel));
-      count = voxel ? item.count : null;
-      metaEl.textContent = voxel ? `${count.toLocaleString()} surface voxels · 64³` : item.note;
-    } else {
-      const r = await getAsset(item.id, () => loadVoxelJSON(item.json));
-      obj = r.obj; metaEl.textContent = `${r.count.toLocaleString()} voxels · 64³ grid`;
-    }
+    const [left, right] = await Promise.all([
+      isMesh ? getAsset(item.id + 'mesh', () => loadGLB(item.mesh, false)) : null,
+      isMesh ? getAsset(item.id + 'vox', () => loadGLB(item.vox, true)) : getAsset(item.id, () => loadVoxelJSON(item.json)),
+    ]);
     if (my !== token) return;
-    scene.children.filter((o) => o.userData.asset).forEach((o) => scene.remove(o));
-    obj.userData.asset = true;
-    scene.add(obj);
-    floor.position.y = -obj.userData.halfHeight - 0.01;
+    place(panes.left, left);
+    place(panes.right, right);
+    const n = isMesh ? item.count : right.userData.count;
+    rightMeta.textContent = `${n.toLocaleString()} ${isMesh ? 'surface ' : ''}voxels · 64³`;
   } catch (e) {
-    if (my === token) metaEl.textContent = 'Could not load this asset';
+    if (my === token) rightMeta.textContent = 'Could not load this asset';
     console.error(e);
   } finally {
     if (my === token) loadingEl.hidden = true;
@@ -171,11 +193,6 @@ function buildLists() {
     b.addEventListener('click', () => show(it));
     voxList.appendChild(b);
   });
-  modesEl.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
-    mode = b.dataset.mode;
-    modesEl.querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
-    if (current && current.mesh) show(current);
-  }));
   syncSpin();
   spinBtn.addEventListener('click', () => { spinning = !spinning; syncSpin(); });
 }
@@ -190,10 +207,9 @@ buildLists();
 new IntersectionObserver(([entry]) => {
   visible = entry.isIntersecting;
   if (visible && !started) {
-    started = true; init();
+    started = true;
+    init();
     const q = new URLSearchParams(location.search);
-    const pick = [...MESHES, ...VOXSETS].find((it) => it.id === q.get('view')) || MESHES[0];
-    if (q.get('mode') === 'voxels') modesEl.querySelector('[data-mode="voxels"]').click();
-    show(pick);
+    show([...MESHES, ...VOXSETS].find((it) => it.id === q.get('view')) || MESHES[0]);
   }
 }, { rootMargin: '200px' }).observe(stage);
