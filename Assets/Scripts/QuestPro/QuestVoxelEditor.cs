@@ -4,7 +4,7 @@ using UnityEngine;
 public enum QuestVoxelEditMode { Move, Fill, Erase, Add }
 
 /// <summary>
-/// Grid-stepped editing of one generated voxel model: a shared selection, Move/Fill/Erase drags and Add strokes.
+/// Grid-stepped editing of one generated voxel model with selection, drags, and brush strokes.
 /// Lives on the voxel root and is replaced with it on every rebuild; only one drag or stroke runs at a time,
 /// and none starts while the generator's request runs, since its rebuild would discard the edit.
 /// </summary>
@@ -25,14 +25,16 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     };
     private readonly HashSet<GeneratedVoxel> selection = new();
     private readonly List<GeneratedVoxel> group = new();
-    private readonly HashSet<GeneratedVoxel> groupSet = new();
     private readonly List<Vector3Int> leftCells = new();
-    private readonly List<GeneratedVoxel> erased = new();
     private readonly HashSet<GeneratedVoxel> stroke = new();
+    private readonly HashSet<GeneratedVoxel> eraseTargets = new();
     private readonly RaycastHit[] hits = new RaycastHit[256];
     private readonly List<(Transform hand, Renderer cube, Material material)> previews = new();
     private Transform busyHand;
     private bool adding;
+    private bool erasing;
+    private Ray previousEraseRay;
+    private float eraseDepth;
     private bool limitReached;
     private QuestVoxelEditMode dragMode;
     private Vector3 handOffset;
@@ -102,12 +104,11 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     // Grabbing a selected voxel drags the whole selection, any other voxel drags alone.
     public bool BeginDrag(GeneratedVoxel grabbed, Transform hand)
     {
-        if (IsBusy || Mode == QuestVoxelEditMode.Add || owner == null || owner.IsRunning || hand == null || !Owns(grabbed)) return false;
+        if (IsBusy || (Mode != QuestVoxelEditMode.Move && Mode != QuestVoxelEditMode.Fill) ||
+            owner == null || owner.IsRunning || hand == null || !Owns(grabbed)) return false;
         group.Clear();
         if (!selection.Contains(grabbed)) group.Add(grabbed);
         else foreach (GeneratedVoxel voxel in selection) if (Owns(voxel)) group.Add(voxel);
-        groupSet.Clear();
-        groupSet.UnionWith(group);
         busyHand = hand;
         adding = limitReached = false;
         dragMode = Mode;
@@ -120,7 +121,7 @@ public sealed class QuestVoxelEditor : MonoBehaviour
 
     public void UpdateDrag(Transform hand)
     {
-        if (!IsBusy || adding || hand != busyHand) return;
+        if (!IsBusy || hand != busyHand || adding || erasing) return;
         for (int i = group.Count - 1; i >= 0; i--) if (group[i] == null) group.RemoveAt(i);
         Vector3Int target = Vector3Int.RoundToInt((transform.InverseTransformPoint(hand.TransformPoint(handOffset)) - grabOrigin) / owner.VoxelSize);
         if (target == dragOffset) return;
@@ -131,6 +132,44 @@ public sealed class QuestVoxelEditor : MonoBehaviour
             Step(steps[i] - dragOffset);
             dragOffset = steps[i];
         }
+    }
+
+    public bool BeginEraseStroke(Transform hand)
+    {
+        if (IsBusy || Mode != QuestVoxelEditMode.Erase || owner == null || owner.IsRunning || hand == null) return false;
+        busyHand = hand;
+        erasing = true;
+        eraseTargets.Clear();
+        previousEraseRay = new Ray(hand.position, hand.forward);
+        eraseDepth = 1f;
+        return true;
+    }
+
+    public void UpdateEraseStroke(Transform hand, float rayDistance)
+    {
+        if (!erasing || hand != busyHand || owner.IsRunning) return;
+        var ray = new Ray(hand.position, hand.forward);
+        if (Physics.Raycast(ray, out RaycastHit hit, rayDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide))
+            eraseDepth = hit.distance;
+
+        // Sample between aim poses so fast sweeps still pick up the voxels along the row.
+        float sweep = Vector3.Distance(previousEraseRay.GetPoint(eraseDepth), ray.GetPoint(eraseDepth));
+        float cellSize = owner.VoxelSize * Mathf.Abs(transform.lossyScale.x);
+        int samples = Mathf.Clamp(Mathf.CeilToInt(sweep / Mathf.Max(0.001f, cellSize * 0.5f)), 1, 32);
+        for (int sample = 1; sample <= samples; sample++)
+        {
+            float t = sample / (float)samples;
+            var brushRay = new Ray(Vector3.Lerp(previousEraseRay.origin, ray.origin, t),
+                Vector3.Slerp(previousEraseRay.direction, ray.direction, t));
+            if (!Physics.Raycast(brushRay, out RaycastHit target, rayDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide))
+                continue;
+
+            var voxel = target.collider.GetComponentInParent<GeneratedVoxel>();
+            if (eraseTargets.Count >= owner.GeneratedVoxelCount - 1 || !Owns(voxel) || !eraseTargets.Add(voxel)) continue;
+            // Keep the collider until release so holding still cannot erase through the model.
+            voxel.SetRenderVisible(false);
+        }
+        previousEraseRay = ray;
     }
 
     public bool BeginAddStroke(Transform hand)
@@ -222,10 +261,19 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     public void End(Transform hand)
     {
         if (hand == null || hand != busyHand) return;
+        if (erasing)
+        {
+            int count = eraseTargets.Count;
+            foreach (GeneratedVoxel voxel in eraseTargets)
+                if (Owns(voxel)) Remove(voxel);
+            eraseTargets.Clear();
+            erasing = false;
+            if (count > 0)
+                owner.ReportStatus($"Erased {count} {(count == 1 ? "voxel" : "voxels")}. {(owner.UsesLocalModel ? "Save Edits" : "Submit Edits")} to keep changes.");
+        }
         busyHand = null;
         adding = false;
         group.Clear();
-        groupSet.Clear();
         stroke.Clear();
     }
 
@@ -266,16 +314,6 @@ public sealed class QuestVoxelEditor : MonoBehaviour
         {
             for (int i = 0; i < group.Count && !limitReached; i++)
                 if (CanPlace(leftCells[i])) Create(leftCells[i], group[i].voxelType, group[i].color, "Fill");
-        }
-        else if (dragMode == QuestVoxelEditMode.Erase)
-        {
-            foreach (GeneratedVoxel voxel in group)
-            {
-                if (!IsOccupied(voxel.Cell)) continue;
-                erased.Clear();
-                foreach (GeneratedVoxel other in cells[voxel.Cell]) if (!groupSet.Contains(other)) erased.Add(other);
-                foreach (GeneratedVoxel other in erased) Remove(other);
-            }
         }
     }
 

@@ -66,6 +66,7 @@ public static class QuestProPlayModeValidation
                 if (generator.IsRunning) return;
                 if (!button.GetComponent<Button>().interactable) return;
                 Require(generator.GeneratedVoxelCount > 100, "Real notebook HTTP response generated " + generator.GeneratedVoxelCount + " voxels");
+                Require(GameObject.Find("Generated_GLB_Model") == null, "Voxel-only scene does not display the textured GLB");
                 var voxels = UnityEngine.Object.FindObjectsByType<QuestVoxelDraggable>(FindObjectsSortMode.None);
                 Require(voxels.Length == generator.GeneratedVoxelCount, "Every returned voxel can be dragged independently");
                 var hand = new GameObject("Validation Hand").transform;

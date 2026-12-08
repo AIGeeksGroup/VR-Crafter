@@ -73,6 +73,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     public bool IsRunning => isRunning;
     public bool RequiresTrellis2 => requireTrellis2;
     public bool UsesLocalModel => loadLocalMesh;
+    public bool HasUmbrella => loadLocalMesh && Resources.Load<TextAsset>(UmbrellaResourceName) != null;
     public string GenerateUrl => generateUrl;
     public string InputImageName => imageToUpload != null ? imageToUpload.name : "none";
     public int GeneratedVoxelCount { get; private set; }
@@ -133,6 +134,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string model_error;
         public string generation_id;
         public int revision;
+        public int stage;
+        public int seed;
+        public string image;
         public string model_space;
         public string revisions_url;
         public string generation_url;
@@ -242,7 +246,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
         if (loadLocalMesh)
         {
-            StartCoroutine(RunGenerationSafely(LoadLocalVoxelsRoutine()));
+            StartCoroutine(RunGenerationSafely(LoadLocalVoxelsRoutine(LocalResourceName, "House")));
             return;
         }
 
@@ -270,62 +274,82 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     }
 
     private const string LocalResourceName = "PropertyDemoVoxels";
-    private const string LocalEditsFileName = "PropertyDemoVoxels.edits.json";
+    private const string UmbrellaResourceName = "03_umbrella";
+    private string activeLocalResource;
+    private ServerResponse activeLocalOriginal;
 
-    private IEnumerator LoadLocalVoxelsRoutine()
+    public void LoadUmbrella()
     {
-        StatusMessage = "Loading bundled house...";
-        TextAsset bundled = Resources.Load<TextAsset>(LocalResourceName);
+        if (Application.isPlaying && loadLocalMesh && !isRunning)
+            StartCoroutine(RunGenerationSafely(LoadLocalVoxelsRoutine(UmbrellaResourceName, "Umbrella")));
+    }
+
+    private IEnumerator LoadLocalVoxelsRoutine(string resourceName, string displayName)
+    {
+        StatusMessage = $"Loading bundled {displayName.ToLowerInvariant()}...";
+        TextAsset bundled = Resources.Load<TextAsset>(resourceName);
         if (bundled == null)
         {
-            StatusMessage = "Bundled house voxel file is missing.";
-            Debug.LogError("[VR-Crafter Local] Missing Resources/" + LocalResourceName + ".json");
+            StatusMessage = $"Bundled {displayName.ToLowerInvariant()} voxel file is missing.";
+            Debug.LogError("[VR-Crafter Local] Missing Resources/" + resourceName + ".json");
             yield break;
         }
         ServerResponse original = JsonUtility.FromJson<ServerResponse>(bundled.text);
-        if (original == null || original.source != "local_glb" || original.voxels == null || original.voxels.Length == 0)
+        bool validSource = resourceName == LocalResourceName
+            ? original?.source == "local_glb"
+            : original?.source == "trellis2" && original.stage == 1 && original.image == "03_umbrella.jpg";
+        if (!validSource || original.status != "done" || original.voxels == null || original.voxels.Length == 0)
         {
-            StatusMessage = "Bundled house voxel file is invalid.";
+            StatusMessage = $"Bundled {displayName.ToLowerInvariant()} voxel file is invalid.";
             yield break;
         }
         ServerResponse selected = original;
-        string path = Path.Combine(Application.persistentDataPath, LocalEditsFileName);
+        string path = Path.Combine(Application.persistentDataPath, resourceName + ".edits.json");
         if (File.Exists(path))
         {
             try
             {
                 ServerResponse saved = JsonUtility.FromJson<ServerResponse>(File.ReadAllText(path));
-                if (saved != null && saved.source == "local_glb" && saved.generation_id == original.generation_id &&
-                    saved.grid_size == original.grid_size && saved.voxels != null)
+                if (saved != null && saved.status == "done" && saved.source == original.source &&
+                    saved.generation_id == original.generation_id && saved.grid_size == original.grid_size &&
+                    saved.image == original.image && saved.seed == original.seed && saved.stage == original.stage && saved.voxels != null)
                     selected = saved;
-                else Debug.LogWarning("[VR-Crafter Local] Saved edits do not match the bundled house; loading original.");
+                else Debug.LogWarning("[VR-Crafter Local] Saved edits do not match " + resourceName + "; loading original.");
             }
             catch (System.Exception e) { Debug.LogWarning("[VR-Crafter Local] Could not read saved edits: " + e.Message); }
         }
-        Debug.Log($"[VR-Crafter Local] Loading {selected.voxels.Length} voxels from " +
-                  (selected == original ? "bundled GLB cache." : path));
+        Debug.Log($"[VR-Crafter Local] Loading {displayName}: {selected.voxels.Length} voxels from " +
+                  (selected == original ? $"Resources/{resourceName}.json." : path));
         yield return ApplyServerResponse(selected);
-        StatusMessage = $"House loaded locally: {GeneratedVoxelCount} voxels. Revision {currentRevision}.";
+        activeLocalResource = resourceName;
+        activeLocalOriginal = original;
+        StatusMessage = $"{displayName} loaded locally: {GeneratedVoxelCount} voxels. Revision {currentRevision}.";
     }
 
     private IEnumerator SaveLocalEditsRoutine()
     {
-        StatusMessage = "Saving edits locally...";
+        StatusMessage = "Saving edits on Quest...";
         yield return null;
-        TextAsset bundled = Resources.Load<TextAsset>(LocalResourceName);
-        if (bundled == null) { StatusMessage = "Bundled house voxel file is missing."; yield break; }
-        ServerResponse original = JsonUtility.FromJson<ServerResponse>(bundled.text);
+        ServerResponse original = activeLocalOriginal;
+        if (original == null) { StatusMessage = "Load a local model first."; yield break; }
         var edited = new List<VoxelData>();
+        var occupied = original.stage == 1 ? new HashSet<Vector3Int>() : null;
         foreach (GeneratedVoxel voxel in voxelRoot.GetComponentsInChildren<GeneratedVoxel>())
         {
             if (voxel == null || !voxel.gameObject.activeSelf || voxel.IsOutsideGrid) continue;
+            if (occupied != null && !occupied.Add(voxel.Cell))
+            {
+                StatusMessage = "Separate overlapping voxels before saving.";
+                yield break;
+            }
             edited.Add(new VoxelData { id = voxel.id, x = voxel.x, y = voxel.y, z = voxel.z,
                 type = voxel.voxelType, color = voxel.color });
         }
-        var saved = new ServerResponse { status = "done", source = "local_glb", response_mode = "voxels",
+        var saved = new ServerResponse { status = "done", source = original.source, response_mode = "voxels",
+            stage = original.stage, seed = original.seed, image = original.image,
             generation_id = original.generation_id, revision = currentRevision + 1,
             grid_size = currentGridSize, voxel_count = edited.Count, voxels = edited.ToArray() };
-        string path = Path.Combine(Application.persistentDataPath, LocalEditsFileName);
+        string path = Path.Combine(Application.persistentDataPath, activeLocalResource + ".edits.json");
         string temporary = path + ".tmp";
         File.WriteAllText(temporary, JsonUtility.ToJson(saved));
         if (File.Exists(path)) File.Delete(path);
@@ -602,7 +626,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
         if (ShouldBuildVoxels())
         {
-            if (r.voxels != null && r.voxels.Length > 0)
+            if (r.voxels != null && (loadLocalMesh || r.voxels.Length > 0))
             {
                 yield return BuildVoxelsRoutine(r);
                 if (modelLoadFailed) StatusMessage += ModelLoadFailedNote;

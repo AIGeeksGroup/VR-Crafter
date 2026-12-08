@@ -14,6 +14,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
     private ModelGenerationServerTest_Voxel generator;
     private Transform workspace;
     private Button generateButton;
+    private Button umbrellaButton;
     private Button submitButton;
     private readonly QuestRayButton[] modeButtons = new QuestRayButton[4];
     private Text statusText;
@@ -69,19 +70,26 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         rightPointer = AddInteractor("Right Quest Controller Pointer", OVRInput.Controller.RTouch);
         var locomotion = cameraRig.gameObject.AddComponent<QuestProLocomotion>();
         locomotion.Initialize(cameraRig.centerEyeAnchor, leftPointer, rightPointer);
-        PlaceWorkspace(false);
+        PlaceWorkspace(Vector3.zero, Quaternion.identity, false);
         PlaceMenu(new Vector3(0f, 1.55f, 0f), Quaternion.identity);
         while (!placedForHeadset)
         {
-            if (OVRManager.isHmdPresent)
+            if (HasTrackedHeadPose())
             {
-                // Let the first tracked head pose settle, rather than fixing the panel to
-                // the editor rig's forward axis during the first initialization frame.
                 yield return new WaitForSecondsRealtime(0.75f);
+                if (!HasTrackedHeadPose()) continue;
+
+                Transform eye = cameraRig.centerEyeAnchor;
+                Quaternion heading = GetLevelHeading(eye);
                 // Never move content already being edited if the user connects Link late.
-                if (generator.GeneratedVoxelCount == 0 && !generator.IsRunning) PlaceWorkspace(true);
-                RecenterMenu();
+                if (generator.GeneratedVoxelCount == 0 && !generator.IsRunning)
+                    PlaceWorkspace(eye.position, heading, true);
+                PlaceMenu(eye.position, heading);
                 placedForHeadset = true;
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (generator.UsesLocalModel && generator.GeneratedVoxelCount == 0 && !generator.IsRunning)
+                    generator.UploadImageAndGenerate();
+#endif
             }
             yield return null;
         }
@@ -99,6 +107,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
 #endif
         if (generateButton == null) return;
         generateButton.interactable = !generator.IsRunning;
+        if (umbrellaButton != null) umbrellaButton.interactable = !generator.IsRunning;
         buttonLabel.text = generator.UsesLocalModel
             ? (generator.IsRunning ? "Loading..." : "Load House")
             : (generator.IsRunning ? "Generating..." : "Get 3D Model");
@@ -108,7 +117,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         if (Time.unscaledTime >= nextControllerStatusUpdate)
         {
             nextControllerStatusUpdate = Time.unscaledTime + 0.2f;
-            controllerStatus.text = $"L: {leftPointer?.InputStatus}   R: {rightPointer?.InputStatus}\nRight stick: Move | Left stick: Height | B/Y: Menu";
+            controllerStatus.text = $"L: {leftPointer?.InputStatus}   R: {rightPointer?.InputStatus}\nRight stick: Move | Left stick: Height | B/Y: Recenter";
         }
         if (!hasGeneratedModel && generator.GeneratedVoxelCount > 0)
         {
@@ -118,14 +127,26 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         }
     }
 
-    private void PlaceWorkspace(bool tracked)
+    private bool HasTrackedHeadPose()
     {
-        Transform eye = cameraRig.centerEyeAnchor;
-        Vector3 forward = Vector3.ProjectOnPlane(eye.forward, Vector3.up).normalized;
-        if (forward.sqrMagnitude < 0.1f) forward = cameraRig.transform.forward;
-        Vector3 position = eye.position + forward * 1.15f;
-        position.y = tracked ? Mathf.Max(cameraRig.transform.position.y + 0.45f, eye.position.y - 0.65f) : 0.85f;
-        workspace.SetPositionAndRotation(position, Quaternion.LookRotation(forward, Vector3.up));
+        return OVRManager.isHmdPresent && OVRManager.hasInputFocus &&
+            OVRPlugin.GetNodeOrientationTracked(OVRPlugin.Node.EyeCenter) &&
+            OVRPlugin.GetNodePositionTracked(OVRPlugin.Node.EyeCenter);
+    }
+
+    private static Quaternion GetLevelHeading(Transform eye)
+    {
+        Vector3 forward = Vector3.ProjectOnPlane(eye.forward, Vector3.up);
+        if (forward.sqrMagnitude < 0.04f)
+            forward = Vector3.Cross(eye.right, Vector3.up);
+        return Quaternion.LookRotation(forward, Vector3.up);
+    }
+
+    private void PlaceWorkspace(Vector3 eyePosition, Quaternion heading, bool tracked)
+    {
+        Vector3 position = eyePosition + heading * Vector3.forward * 1.15f;
+        position.y = tracked ? Mathf.Max(cameraRig.transform.position.y + 0.45f, eyePosition.y - 0.65f) : 0.85f;
+        workspace.SetPositionAndRotation(position, heading);
     }
 
     private QuestProTriggerInteractor AddInteractor(string name, OVRInput.Controller hand)
@@ -136,26 +157,30 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         pointer.transform.SetParent(cameraRig.trackingSpace, false);
         var interactor = pointer.AddComponent<QuestProTriggerInteractor>();
         interactor.Initialize(hand);
-        interactor.RecenterRequested += RecenterMenu;
+        interactor.RecenterRequested += RecenterWorkspace;
         return interactor;
     }
 
-    [ContextMenu("Center VR Menu In View")]
-    public void RecenterMenu()
+    [ContextMenu("Center VR Workspace In View")]
+    public void RecenterWorkspace()
     {
-        if (menu == null || cameraRig == null || cameraRig.centerEyeAnchor == null) return;
+        if (menu == null || cameraRig == null || cameraRig.centerEyeAnchor == null ||
+            QuestVoxelEditor.Active?.IsBusy == true) return;
         var eye = cameraRig.centerEyeAnchor;
-        PlaceMenu(eye.position, eye.rotation);
+        Quaternion heading = GetLevelHeading(eye);
+        PlaceWorkspace(eye.position, heading, true);
+        PlaceMenu(eye.position, heading);
     }
 
-    private void PlaceMenu(Vector3 eyePosition, Quaternion eyeRotation)
+    private void PlaceMenu(Vector3 eyePosition, Quaternion heading)
     {
-        Vector3 position = eyePosition + eyeRotation * Vector3.forward * 1.05f;
+        Vector3 position = eyePosition + heading * Vector3.forward * 1.05f;
+        if (hasGeneratedModel) position += Vector3.up * 0.32f;
 #if UNITY_EDITOR
         // Leave the model visible beside the controls when using the desktop preview.
-        if (desktopPreviewCamera != null) position += eyeRotation * Vector3.left * 0.65f;
+        if (desktopPreviewCamera != null) position += heading * Vector3.left * 0.65f;
 #endif
-        menu.SetPositionAndRotation(position, eyeRotation);
+        menu.SetPositionAndRotation(position, heading);
     }
 
 #if UNITY_EDITOR
@@ -205,7 +230,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         background.GetComponent<Image>().color = new Color(0.035f, 0.055f, 0.085f, 0.97f);
         background.GetComponent<Image>().raycastTarget = false;
         CreateText(canvasObject.transform, "Title", "3D MODEL WORKSPACE", new Vector2(0f, 195f), new Vector2(500f, 55f), 30);
-        string instructions = "Grip: select   A/X: clear   Trigger: use mode\nMove/Fill/Erase drag the selection. Add places voxels.";
+        string instructions = "Grip: select   A/X: clear   Trigger: use mode\nErase: hold trigger and sweep across voxels.";
 #if UNITY_EDITOR
         if (desktopPreviewCamera != null) instructions = "Desktop preview: use DESKTOP CONTROLS in the Game view.\nWheel zooms; right drag orbits; left drag edits voxels.";
 #endif
@@ -220,8 +245,17 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         }
         string loadLabel = generator.UsesLocalModel ? "Load House" : "Get 3D Model";
         string saveLabel = generator.UsesLocalModel ? "Save Edits" : "Submit Edits";
-        (generateButton, buttonLabel) = CreateButton(loadLabel, loadLabel, new Vector2(-120f, -45f), new Vector2(220f, 80f), generator.UploadImageAndGenerate);
-        submitButton = CreateButton(saveLabel, saveLabel, new Vector2(120f, -45f), new Vector2(220f, 80f), generator.SubmitEdits).Item1;
+        if (generator.HasUmbrella)
+        {
+            (generateButton, buttonLabel) = CreateButton(loadLabel, loadLabel, new Vector2(-175f, -45f), new Vector2(164f, 80f), generator.UploadImageAndGenerate);
+            umbrellaButton = CreateButton("Load Umbrella", "Load Umbrella", new Vector2(0f, -45f), new Vector2(174f, 80f), generator.LoadUmbrella).Item1;
+            submitButton = CreateButton(saveLabel, saveLabel, new Vector2(175f, -45f), new Vector2(164f, 80f), generator.SubmitEdits).Item1;
+        }
+        else
+        {
+            (generateButton, buttonLabel) = CreateButton(loadLabel, loadLabel, new Vector2(-120f, -45f), new Vector2(220f, 80f), generator.UploadImageAndGenerate);
+            submitButton = CreateButton(saveLabel, saveLabel, new Vector2(120f, -45f), new Vector2(220f, 80f), generator.SubmitEdits).Item1;
+        }
         statusText = CreateText(canvasObject.transform, "Status", "Ready", new Vector2(0f, -140f), new Vector2(490f, 110f), 22);
         controllerStatus = CreateText(canvasObject.transform, "Controller Status", "Waiting for controllers", new Vector2(0f, -207f), new Vector2(525f, 45f), 18);
     }

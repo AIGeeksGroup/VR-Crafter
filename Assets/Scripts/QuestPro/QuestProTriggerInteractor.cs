@@ -122,7 +122,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         QuestVoxelDraggable rayVoxel = null;
         QuestRayButton button = null;
 
-        if (held == null && !(editing && editMode != QuestVoxelEditMode.Add))
+        if (held == null && (!editing || editMode == QuestVoxelEditMode.Add || editMode == QuestVoxelEditMode.Erase))
         {
             if (Physics.Raycast(transform.position, transform.forward, out RaycastHit hit,
                 rayDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide))
@@ -152,6 +152,10 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
             {
                 if (active.BeginAddStroke(transform)) StartEdit(active, null);
             }
+            else if (QuestVoxelEditor.Mode == QuestVoxelEditMode.Erase && active != null)
+            {
+                if (active.BeginEraseStroke(transform)) StartEdit(active, null);
+            }
             else if (EditorVoxel(candidate, active) is GeneratedVoxel voxel)
             {
                 if (active.BeginDrag(voxel, transform)) StartEdit(active, candidate);
@@ -169,6 +173,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
             end = held.transform.position;
         }
         else if (editing && editMode == QuestVoxelEditMode.Add) editor.UpdateAddStroke(transform, rayDistance);
+        else if (editing && editMode == QuestVoxelEditMode.Erase) editor.UpdateEraseStroke(transform, rayDistance);
         else if (editing)
         {
             editor.UpdateDrag(transform);

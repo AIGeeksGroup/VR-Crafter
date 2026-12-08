@@ -77,7 +77,13 @@ public static class QuestProInputValidation
                 InputState.Change(device.GetChildControl<AxisControl>("trigger"), 0.8f);
                 InputState.Change(device.GetChildControl<Vector2Control>("thumbstick"), new Vector2(0.6f, -0.8f));
                 InputState.Change(device.GetChildControl<AxisControl>("grip"), 0.8f);
-                InputState.Change(device.GetChildControl<ButtonControl>("primaryButton"), 1f);
+                // Binary OpenXR buttons can occupy a single bit. Change the full
+                // device state so Input System can update that bitfield control.
+                using (StateEvent.From(device, out var buttonEvent))
+                {
+                    device.GetChildControl<ButtonControl>("primaryButton").WriteValueIntoEvent(1f, buttonEvent);
+                    InputState.Change(device, buttonEvent);
+                }
                 Debug.Log($"[Input regression] {device.layout} added={device.added} enabled={device.enabled} " +
                     $"tracked={device.GetChildControl<ButtonControl>("pointer/isTracked").ReadValue()} pressed={device.GetChildControl<ButtonControl>("pointer/isTracked").isPressed} " +
                     $"flags={device.GetChildControl<IntegerControl>("pointer/trackingState").ReadValue()} trigger={device.GetChildControl<AxisControl>("trigger").ReadValue()}");
