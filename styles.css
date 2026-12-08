@@ -301,3 +301,27 @@ h3{font-family:var(--font-display);font-size:17px;line-height:1.4;font-weight:50
 .viewer-stage.split-v .viewer-input{left:50%;top:25%;width:min(40%,180px);transform:translate(-50%,-40%)}
 @media(min-width:851px){.viewer-stage{height:600px}}
 @media(max-width:850px){.viewer-stage{height:560px}}
+/* Multi-pane synced viewers */
+.multi-view{position:relative;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:radial-gradient(ellipse at 50% 45%,#2a1d40 0%,#15111d 60%,#0d0b13 100%)}
+.mv-canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:pan-y}
+.mv-canvas:active{cursor:grabbing}
+.mv-grid{position:relative;display:grid;pointer-events:none;height:100%}
+.mv-cell{position:relative;min-height:0}
+.mv-label{position:absolute;top:14px;left:14px;right:10px;display:flex;flex-direction:column;gap:2px;font-size:9px;letter-spacing:1.4px;color:var(--purple)}
+.mv-label small{font-size:10px;letter-spacing:.2px;color:var(--muted)}
+.mv-loading{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:10px;font-size:12px;color:#c9b9e2;pointer-events:none}
+.mv-row{height:330px}
+.mv-row .mv-grid{grid-template-columns:repeat(6,1fr)}
+.mv-row .mv-cell:nth-child(2n+1):not(:first-child){border-left:1px solid #b98ff133}
+.mv-row .mv-cell:nth-child(2n){background:linear-gradient(90deg,#b98ff10a,transparent)}
+.mv-footer{display:flex;justify-content:space-between;align-items:center;margin-top:12px;padding-inline:4px}
+.mv-pair{height:600px}
+.mv-pair .mv-grid{grid-template-columns:1fr 1fr}
+.mv-pair .mv-cell+.mv-cell{border-left:1px solid #b98ff133}
+.mv-pair .viewer-input{position:absolute;left:50%;top:50%;transform:translate(-50%,-46%);width:min(70%,330px);padding:0;border:0;background:none;backdrop-filter:none;right:auto}
+.mv-bottom{position:absolute;left:20px;right:20px;bottom:16px;display:flex;justify-content:space-between;align-items:center;pointer-events:none}
+.mv-bottom button{pointer-events:auto}
+#voxels .viewer-panel{max-height:600px}
+@media(max-width:1150px){.mv-row{height:auto}.mv-row .mv-grid{grid-template-columns:repeat(2,1fr);grid-auto-rows:260px}.mv-row .mv-cell:nth-child(2n+1):not(:first-child){border-left:0;border-top:1px solid #b98ff133}.mv-row .mv-cell:nth-child(2n+1):not(:first-child)+.mv-cell{border-top:1px solid #b98ff133}.mv-pair{height:540px}}
+@media(max-width:850px){.mv-pair{height:auto}.mv-pair .mv-grid{grid-template-columns:1fr;grid-auto-rows:340px}.mv-pair .mv-cell+.mv-cell{border-left:0;border-top:1px solid #b98ff133}.mv-pair .viewer-input{width:min(60%,240px)}}
+@media(max-width:650px){.mv-row .mv-grid{grid-auto-rows:200px}.mv-label small{font-size:9px}}
