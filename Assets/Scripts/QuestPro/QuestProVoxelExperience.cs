@@ -22,11 +22,17 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
     private Font font;
     private bool placedForHeadset;
     private Transform menu;
+    private QuestPanelHandle panelHandle;
     private Text controllerStatus;
     private QuestProTriggerInteractor leftPointer;
     private QuestProTriggerInteractor rightPointer;
     private bool hasGeneratedModel;
     private float nextControllerStatusUpdate;
+#if UNITY_ANDROID && !UNITY_EDITOR
+    private int recenterAfterFrame = -1;
+    private bool placeModelWhenTracked;
+    private float initialRigHeight;
+#endif
 #if UNITY_EDITOR
     private Camera desktopPreviewCamera;
 #endif
@@ -53,6 +59,75 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
 #endif
     }
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+    private void OnEnable()
+    {
+        if (!generator.UsesLocalModel) return;
+        generator.LocalModelLoading += PlaceLocalModelInView;
+        OVRManager.TrackingOriginChangePending += OnTrackingOriginChange;
+        // Boundary setup runs in the headset system UI. Recover on return even
+        // when the runtime does not emit a tracking origin change.
+        OVRManager.InputFocusAcquired += QueueStandaloneRecenter;
+    }
+
+    private void OnDisable()
+    {
+        generator.LocalModelLoading -= PlaceLocalModelInView;
+        OVRManager.TrackingOriginChangePending -= OnTrackingOriginChange;
+        OVRManager.InputFocusAcquired -= QueueStandaloneRecenter;
+        recenterAfterFrame = -1;
+        placeModelWhenTracked = false;
+    }
+
+    private void OnTrackingOriginChange(OVRManager.TrackingOrigin origin, OVRPose? previousSpace)
+    {
+        // This scene uses a floor-level tracking origin.
+        if (origin == OVRManager.TrackingOrigin.FloorLevel) QueueStandaloneRecenter();
+    }
+
+    private void QueueStandaloneRecenter()
+    {
+        // Allow the camera rig to receive the new tracking pose before reading it.
+        recenterAfterFrame = Time.frameCount + 2;
+    }
+
+    private void LateUpdate()
+    {
+        if (!placedForHeadset || !HasTrackedHeadPose()) return;
+        if (recenterAfterFrame >= 0)
+        {
+            if (Time.frameCount < recenterAfterFrame || generator.IsRunning ||
+                QuestVoxelEditor.Active?.IsBusy == true || panelHandle?.IsHeld == true) return;
+            CenterStandalonePlayer();
+        }
+        else if (placeModelWhenTracked)
+        {
+            PlaceLocalModelInView();
+        }
+    }
+
+    private void CenterStandalonePlayer()
+    {
+        recenterAfterFrame = -1;
+        var eye = cameraRig.centerEyeAnchor;
+        var rig = cameraRig.transform;
+        // The tiled floor is centered at world X/Z zero. Keep physical head height.
+        rig.position += new Vector3(-eye.position.x, initialRigHeight - rig.position.y, -eye.position.z);
+        panelHandle?.ResetPlacement();
+        PlaceLocalModelInView();
+    }
+
+    private void PlaceLocalModelInView()
+    {
+        placeModelWhenTracked = !HasTrackedHeadPose();
+        if (placeModelWhenTracked) return;
+        var eye = cameraRig.centerEyeAnchor;
+        var heading = GetLevelHeading(eye);
+        PlaceWorkspace(eye.position, heading, true);
+        if (panelHandle?.WasMoved != true) PlaceMenu(eye.position, heading);
+    }
+#endif
+
     private IEnumerator Start()
     {
         if (cameraRig == null)
@@ -70,6 +145,9 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         rightPointer = AddInteractor("Right Quest Controller Pointer", OVRInput.Controller.RTouch);
         var locomotion = cameraRig.gameObject.AddComponent<QuestProLocomotion>();
         locomotion.Initialize(cameraRig.centerEyeAnchor, leftPointer, rightPointer);
+#if UNITY_ANDROID && !UNITY_EDITOR
+        initialRigHeight = cameraRig.transform.position.y;
+#endif
         PlaceWorkspace(Vector3.zero, Quaternion.identity, false);
         PlaceMenu(new Vector3(0f, 1.55f, 0f), Quaternion.identity);
         while (!placedForHeadset)
@@ -87,6 +165,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
                 PlaceMenu(eye.position, heading);
                 placedForHeadset = true;
 #if UNITY_ANDROID && !UNITY_EDITOR
+                if (generator.UsesLocalModel) CenterStandalonePlayer();
                 if (generator.UsesLocalModel && generator.GeneratedVoxelCount == 0 && !generator.IsRunning)
                     generator.UploadImageAndGenerate();
 #endif
@@ -106,6 +185,8 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         }
 #endif
         if (generateButton == null) return;
+        if (panelHandle != null && !panelHandle.IsHeld && HasTrackedHeadPose())
+            panelHandle.FaceWearer();
         generateButton.interactable = !generator.IsRunning;
         if (umbrellaButton != null) umbrellaButton.interactable = !generator.IsRunning;
         buttonLabel.text = generator.UsesLocalModel
@@ -122,7 +203,7 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         if (!hasGeneratedModel && generator.GeneratedVoxelCount > 0)
         {
             // Keep the menu horizontally centered, with room to see the generated model.
-            menu.position += Vector3.up * 0.32f;
+            if (panelHandle?.WasMoved != true) menu.position += Vector3.up * 0.32f;
             hasGeneratedModel = true;
         }
     }
@@ -165,10 +246,11 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
     public void RecenterWorkspace()
     {
         if (menu == null || cameraRig == null || cameraRig.centerEyeAnchor == null ||
-            QuestVoxelEditor.Active?.IsBusy == true) return;
+            QuestVoxelEditor.Active?.IsBusy == true || panelHandle?.IsHeld == true) return;
         var eye = cameraRig.centerEyeAnchor;
         Quaternion heading = GetLevelHeading(eye);
         PlaceWorkspace(eye.position, heading, true);
+        panelHandle?.ResetPlacement();
         PlaceMenu(eye.position, heading);
     }
 
@@ -229,8 +311,21 @@ public sealed class QuestProVoxelExperience : MonoBehaviour
         Stretch(background.GetComponent<RectTransform>());
         background.GetComponent<Image>().color = new Color(0.035f, 0.055f, 0.085f, 0.97f);
         background.GetComponent<Image>().raycastTarget = false;
-        CreateText(canvasObject.transform, "Title", "3D MODEL WORKSPACE", new Vector2(0f, 195f), new Vector2(500f, 55f), 30);
+        var title = CreateText(canvasObject.transform, "Title", "3D MODEL WORKSPACE", new Vector2(0f, 195f), new Vector2(500f, 55f), 30);
         string instructions = "Grip: select   A/X: clear   Trigger: use mode\nErase: hold trigger and sweep across voxels.";
+#if UNITY_ANDROID && !UNITY_EDITOR
+        if (generator.UsesLocalModel)
+        {
+            title.text = "CONTROLS";
+            var bar = new GameObject("Panel grab bar", typeof(RectTransform), typeof(BoxCollider));
+            bar.transform.SetParent(menu, false);
+            bar.transform.localPosition = new Vector3(0f, -272f, 0f);
+            bar.GetComponent<BoxCollider>().size = new Vector3(220f, 54f, 24f);
+            panelHandle = bar.AddComponent<QuestPanelHandle>();
+            panelHandle.SetWearer(cameraRig.centerEyeAnchor);
+            CreateText(menu, "Grab hint", "Hold trigger to move", new Vector2(0f, -312f), new Vector2(300f, 38f), 20);
+        }
+#endif
 #if UNITY_EDITOR
         if (desktopPreviewCamera != null) instructions = "Desktop preview: use DESKTOP CONTROLS in the Game view.\nWheel zooms; right drag orbits; left drag edits voxels.";
 #endif

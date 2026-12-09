@@ -73,6 +73,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     public bool IsRunning => isRunning;
     public bool RequiresTrellis2 => requireTrellis2;
     public bool UsesLocalModel => loadLocalMesh;
+    public event System.Action LocalModelLoading;
     public bool HasUmbrella => loadLocalMesh && Resources.Load<TextAsset>(UmbrellaResourceName) != null;
     public string GenerateUrl => generateUrl;
     public string InputImageName => imageToUpload != null ? imageToUpload.name : "none";
@@ -320,6 +321,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         }
         Debug.Log($"[VR-Crafter Local] Loading {displayName}: {selected.voxels.Length} voxels from " +
                   (selected == original ? $"Resources/{resourceName}.json." : path));
+        LocalModelLoading?.Invoke();
         yield return ApplyServerResponse(selected);
         activeLocalResource = resourceName;
         activeLocalOriginal = original;

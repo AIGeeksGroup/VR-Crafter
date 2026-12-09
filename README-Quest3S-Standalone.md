@@ -16,6 +16,15 @@ The November 30 demo ran as a native Android app on the Quest 3S. A Windows PC b
 4. Point the controller at **Load House** or **Load Umbrella**. Choose **Move**, **Fill**, **Erase**, or **Add**. Use the grip to select, A/X to clear, and the trigger to apply the selected mode. In Erase, hold the trigger and sweep across voxels to erase a row.
 5. Press **Save Edits**. Unity writes a separate `<model>.edits.json` to the app's persistent data directory and increments the local revision. The bundled original stays intact. Loading the same model again restores its saved edits when the source metadata matches.
 
+## Position the controls and model
+
+- Aim either controller at the **white bar below the controls panel** and hold the **index trigger** to grab it. The bar turns cyan. Move your hand in 3D or move that controller's thumbstick forward and back to adjust distance. Release the trigger to place the panel.
+- The panel turns and tilts toward the wearer during the grab and after release. Its position stays fixed after release until it is moved or recentered.
+- Loading either bundled model places it in front of your current heading. A manually placed controls panel keeps its position when switching models.
+- Press **B** or **Y** to bring the workspace and controls back in front of you. The Android build also recenters the player on the Unity floor when it receives a floor tracking-origin change or regains input focus after the Quest system UI.
+
+The December 8 build was installed and launched on a Quest 3S. Grab, rotation, and boundary reset still need a hands-on verification pass. The local APK was packaged with Android release lint skipped after a Gradle cache error.
+
 ## Export and backend handoff
 
 Reconnect the headset over USB to export the saved umbrella edits.

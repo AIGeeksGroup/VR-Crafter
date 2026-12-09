@@ -21,8 +21,8 @@ public sealed class QuestProLocomotion : MonoBehaviour
     private void LateUpdate()
     {
         if (eye == null) return;
-        Vector2 planar = right != null && right.IsTracked ? right.JoystickValue : Vector2.zero;
-        float vertical = left != null && left.IsTracked ? left.JoystickValue.y : 0f;
+        Vector2 planar = right != null && right.IsTracked && !right.IsMovingPanel ? right.JoystickValue : Vector2.zero;
+        float vertical = left != null && left.IsTracked && !left.IsMovingPanel ? left.JoystickValue.y : 0f;
         Vector3 delta = CalculateMotion(eye.forward, planar, vertical, moveSpeed, heightSpeed, deadzone, Mathf.Min(Time.unscaledDeltaTime, 0.05f));
         if (delta.sqrMagnitude > 0f) transform.position += delta;
     }

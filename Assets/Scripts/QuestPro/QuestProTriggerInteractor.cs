@@ -12,6 +12,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
     private LineRenderer line;
     private Material lineMaterial;
     private QuestVoxelDraggable held;
+    private QuestPanelHandle heldPanel;
     private QuestRayButton hoveredButton;
     private QuestVoxelDraggable hoveredVoxel;
     private QuestVoxelEditor editor;
@@ -30,6 +31,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
     public bool IsTracked { get; private set; }
     public float TriggerValue { get; private set; }
     public Vector2 JoystickValue { get; private set; }
+    public bool IsMovingPanel => heldPanel != null;
     public event System.Action RecenterRequested;
     // Ray colors while dragging or placing, indexed by QuestVoxelEditMode; Move keeps the original drag orange.
     private static readonly Color[] ModeColors = { new(1f, 0.75f, 0.1f), new(0.3f, 1f, 0.4f), new(1f, 0.3f, 0.3f), new(0.55f, 0.45f, 1f) };
@@ -98,9 +100,10 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         gripHeld = tracked && grip >= (gripHeld ? 0.45f : 0.65f);
         if (tracked && primary && !primaryPressed && active != null) active.ClearSelection();
         primaryPressed = tracked && primary;
-        if (gripHeld && active != null && Physics.Raycast(transform.position, transform.forward, out RaycastHit hit,
-            rayDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide))
-            active.Select(hit.collider.GetComponentInParent<GeneratedVoxel>());
+        if (!gripHeld || heldPanel != null || !Physics.Raycast(transform.position, transform.forward, out RaycastHit hit,
+            rayDistance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide)) return;
+
+        active?.Select(hit.collider.GetComponentInParent<GeneratedVoxel>());
     }
 
     private void ProcessInput(bool tracked, float trigger)
@@ -109,6 +112,16 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         {
             ResetInteraction();
             return;
+        }
+
+        if (heldPanel != null)
+        {
+            if (trigger > 0.45f)
+            {
+                DrawRay(heldPanel.Move(JoystickValue.y, rayDistance), Color.cyan);
+                return;
+            }
+            ReleasePanel();
         }
 
         var active = QuestVoxelEditor.Active;
@@ -121,6 +134,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         QuestVoxelDraggable candidate = null;
         QuestVoxelDraggable rayVoxel = null;
         QuestRayButton button = null;
+        bool overPanelHandle = false;
 
         if (held == null && (!editing || editMode == QuestVoxelEditMode.Add || editMode == QuestVoxelEditMode.Erase))
         {
@@ -129,6 +143,18 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
             {
                 end = hit.point;
                 button = hit.collider.GetComponentInParent<QuestRayButton>();
+                var handle = hit.collider.GetComponentInParent<QuestPanelHandle>();
+                overPanelHandle = handle != null;
+                if (overPanelHandle && down && !pressed && !editing && handle.TryGrab(transform, hit.distance))
+                {
+                    heldPanel = handle;
+                    pressed = true;
+                    SetHoveredButton(null);
+                    SetHoveredVoxel(null);
+                    active?.HidePreview(transform);
+                    DrawRay(end, Color.cyan);
+                    return;
+                }
                 candidate = hit.collider.GetComponentInParent<QuestVoxelDraggable>();
                 if (candidate != null && !candidate.isActiveAndEnabled) candidate = null;
                 rayVoxel = candidate;
@@ -136,7 +162,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
 
             // Prefer the visible ray target. Nearby grabbing remains available
             // when the ray does not hit a button or voxel.
-            if (button == null && candidate == null)
+            if (button == null && !overPanelHandle && candidate == null)
             {
                 var near = FindNearestVoxel();
                 if (near != null) candidate = near;
@@ -145,7 +171,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         }
 
         SetHoveredButton(button);
-        if (down && !pressed)
+        if (down && !pressed && !overPanelHandle)
         {
             if (button != null) button.Press();
             else if (QuestVoxelEditor.Mode == QuestVoxelEditMode.Add && active != null)
@@ -183,16 +209,27 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
         SetHoveredVoxel(held != null ? held : editTarget != null ? editTarget : rayVoxel);
         if (active != null)
         {
-            if (QuestVoxelEditor.Mode == QuestVoxelEditMode.Add && button == null) active.UpdatePreview(transform, rayDistance);
+            if (QuestVoxelEditor.Mode == QuestVoxelEditMode.Add && button == null && !overPanelHandle) active.UpdatePreview(transform, rayDistance);
             else active.HidePreview(transform);
         }
 
         Color color = held != null ? ModeColors[0] : editing ? ModeColors[(int)editMode] : gripHeld ? QuestVoxelEditor.SelectedColor :
-            candidate != null || button != null ? Color.cyan : new Color(0.4f, 0.65f, 0.8f, 0.65f);
+            candidate != null || button != null || overPanelHandle ? Color.cyan : new Color(0.4f, 0.65f, 0.8f, 0.65f);
+        DrawRay(end, color);
+    }
+
+    private void DrawRay(Vector3 end, Color color)
+    {
         line.enabled = true;
         line.startColor = line.endColor = color;
         line.SetPosition(0, transform.position);
         line.SetPosition(1, end);
+    }
+
+    private void ReleasePanel()
+    {
+        if (heldPanel != null) heldPanel.Release();
+        heldPanel = null;
     }
 
     private QuestVoxelDraggable FindNearestVoxel()
@@ -265,6 +302,7 @@ public sealed class QuestProTriggerInteractor : MonoBehaviour
 
     private void ResetInteraction()
     {
+        ReleasePanel();
         Release();
         SetHoveredButton(null);
         SetHoveredVoxel(null);
