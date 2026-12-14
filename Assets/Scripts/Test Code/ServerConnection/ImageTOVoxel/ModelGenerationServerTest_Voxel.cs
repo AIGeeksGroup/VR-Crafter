@@ -35,8 +35,6 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
     [Header("Input")]
     [SerializeField] private Texture2D imageToUpload;
-    [SerializeField, Min(-1), Tooltip("Use -1 for the server default, or set a seed for repeatable experiments.")]
-    private int generationSeed = -1;
     [SerializeField] private OutputMode outputMode = OutputMode.Voxels;
     [SerializeField, Min(1)] private int maxVoxels = 12000;
     [SerializeField] private bool autoRunOnPlay = false;
@@ -68,21 +66,6 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     private bool isRunning;
     private UnityWebRequest activeRequest;
     public bool IsRunning => isRunning;
-    public GameObject LoadedModel => modelRoot;
-    public void SetReferenceImage(Texture2D image) => imageToUpload = image;
-    public bool HasAlignedModel => alignModelToVoxels && modelRoot != null && !modelLoadFailed;
-    public string GenerationUrl => generationUrl;
-    public int CurrentRevision => currentRevision;
-    public bool SupportsRoofPatches => !string.IsNullOrEmpty(patchUrl);
-    public bool HasPendingHole { get; private set; }
-    public bool SupportsVolumes { get; private set; }
-    public bool SupportsContourDesign { get; private set; }
-    public string DesignUrl { get; private set; }
-    public int[] HoleContour { get; private set; }
-    public int[] HoleBounds { get; private set; }
-    public int HoleDirection { get; private set; }
-    public Vector2Int HoleCenter { get; private set; }
-    private string patchUrl;
     public int GeneratedVoxelCount { get; private set; }
     public int VoxelDrawBatchCount => voxelBatch != null ? voxelBatch.ChunkCount : 0;
     public string StatusMessage { get; private set; } = "Ready. Select Get 3D Model.";
@@ -90,10 +73,10 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
     public int GridSize => currentGridSize;
     public float VoxelSize => voxelSize;
     public int MaxVoxels => maxVoxels;
-    // Needs the editor of the current root, which is attached only after a complete build: a build cut short
-    // never submits its partial voxel set, whose missing ids the server would delete.
-    public bool CanSubmitEdits => !isRunning && voxelRoot != null && !string.IsNullOrEmpty(revisionsUrl) &&
-        QuestVoxelEditor.Active != null && QuestVoxelEditor.Active.gameObject == voxelRoot && !QuestVoxelEditor.Active.IsBusy;
+    public bool HasRevisionEndpoint => !string.IsNullOrEmpty(revisionsUrl);
+    // Needs a complete voxel root and the revision endpoint. Do not require QuestVoxelEditor.Active:
+    // after a domain reload or a second generated root, Active can be null while the voxel set is valid.
+    public bool CanSubmitEdits => !isRunning && voxelRoot != null && HasRevisionEndpoint;
     private int currentGridSize = 64;
     private float appliedVoxelSize = -1f;
     private float alignedModelVoxelSize = -1f;
@@ -143,15 +126,6 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public string model_space;
         public string revisions_url;
         public string generation_url;
-        public string patch_url;
-        public bool patch_pending;
-        public bool volume_patches;
-        public bool contour_design;
-        public string design_url;
-        public int[] patch_contour;
-        public int[] patch_bounds;
-        public int patch_direction;
-        public int patch_x, patch_z;
         public int grid_size;
         public int voxel_count;
         public VoxelData[] voxels;
@@ -174,20 +148,6 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
         public int base_revision;
         public int max_voxels;
         public EditedVoxel[] voxels;
-    }
-
-    [System.Serializable]
-    private class PatchRequest : RevisionRequest
-    {
-        public string operation;
-        public int center_x, center_z;
-        public int[] selected_ids;
-        public int[] bounds;
-        public int direction;
-        public string style;
-        public int[] contour;
-        public int depth, offset;
-        public string description, preview_png;
     }
 
     [System.Serializable]
@@ -266,6 +226,49 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
     public void ReportStatus(string message) => StatusMessage = message;
 
+    public void SetMaxVoxels(int value)
+    {
+        maxVoxels = Mathf.Max(1, value);
+    }
+
+    /// <summary>Builds a fresh voxel root from Amodal3R/next-pipeline cell coordinates.</summary>
+    public void RebuildVoxels(IReadOnlyList<Vector3Int> cells, int gridSize = 64)
+    {
+        StartCoroutine(RebuildVoxelsRoutine(cells, gridSize));
+    }
+
+    private IEnumerator RebuildVoxelsRoutine(IReadOnlyList<Vector3Int> cells, int gridSize)
+    {
+        DestroyGeneratedObject(voxelRoot);
+        DestroyGeneratedObject(modelRoot);
+        modelRoot = null;
+        currentGridSize = gridSize > 0 ? gridSize : 64;
+        voxelRoot = new GameObject("Generated_Voxels");
+        PlaceRoot(voxelRoot, voxelParent, voxelRootPosition, voxelRootScale);
+        appliedVoxelSize = voxelSize;
+        voxelBatch = null;
+        if (voxelPrefab == null && voxelShape == PrimitiveType.Cube)
+        {
+            voxelBatch = voxelRoot.AddComponent<QuestVoxelBatchRenderer>();
+            voxelBatch.Initialize();
+        }
+        GeneratedVoxelCount = 0;
+        int count = Mathf.Min(cells.Count, maxVoxels);
+        for (int i = 0; i < count; i++)
+        {
+            CreateVoxel(i, cells[i], "occupied", "#C8C8C8");
+            if (i % 128 == 127)
+            {
+                if (voxelBatch != null) voxelBatch.FlushDirty();
+                yield return null;
+            }
+        }
+        if (voxelBatch != null) voxelBatch.FlushDirty();
+        voxelRoot.AddComponent<QuestVoxelEditor>().Initialize(this);
+        Debug.Log("[ModelGenerationServerTest] Amodal voxels built: " + GeneratedVoxelCount);
+        StatusMessage = $"Amodal: {GeneratedVoxelCount} voxels ready.";
+    }
+
     // Traverse nested enumerators so an exception in download, parsing or object creation
     // always restores the button and disposes the request. Yield instructions still run in Unity.
     private IEnumerator RunGenerationSafely(IEnumerator routine)
@@ -343,8 +346,6 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
             new MultipartFormDataSection("max_voxels", maxVoxels.ToString())
         };
 
-        if (generationSeed >= 0)
-            form.Add(new MultipartFormDataSection("seed", generationSeed.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         Debug.Log("[ModelGenerationServerTest] Uploading image to: " + generateUrl);
 
         StatusMessage = "Generating model. Please wait...";
@@ -362,21 +363,11 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
             yield break;
         }
 
+        Debug.Log("[ModelGenerationServerTest] Response received: " + request.downloadHandler.text.Length + " chars");
         yield return ApplyServerResponse(ParseServerResponse(request.downloadHandler.text));
     }
 
-    public void SubmitRoofPatch(string operation, Vector2Int center, int[] selectedIds,
-        int[] bounds = null, int direction = 2, string style = "sample", int[] contour = null,
-        int depth = 4, int offset = 0, string description = "", string previewPng = "")
-    {
-        if (!Application.isPlaying || !CanSubmitEdits || !SupportsRoofPatches) return;
-        var patch = new PatchRequest { operation = operation, center_x = center.x, center_z = center.y,
-            selected_ids = selectedIds, bounds = bounds, direction = direction, style = style,
-            contour = contour, depth = depth, offset = offset, description = description, preview_png = previewPng };
-        StartCoroutine(RunGenerationSafely(SubmitEditsRoutine(patch)));
-    }
-
-    private IEnumerator SubmitEditsRoutine(PatchRequest patch = null)
+    private IEnumerator SubmitEditsRoutine()
     {
         var edited = new List<EditedVoxel>();
         int outside = 0;
@@ -385,19 +376,11 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
             if (voxel.IsOutsideGrid) { outside++; continue; }
             edited.Add(new EditedVoxel { id = voxel.id, x = voxel.x, y = voxel.y, z = voxel.z, type = voxel.voxelType, color = voxel.color });
         }
-        if (patch != null && outside > 0)
-        {
-            StatusMessage = "Submit other voxel edits before editing a roof patch.";
-            yield break;
-        }
-        RevisionRequest body = patch ?? new RevisionRequest();
-        body.base_revision = currentRevision;
-        body.max_voxels = maxVoxels;
-        body.voxels = edited.ToArray();
+        var body = new RevisionRequest { base_revision = currentRevision, max_voxels = maxVoxels, voxels = edited.ToArray() };
 
         Debug.Log($"[ModelGenerationServerTest] Submitting {edited.Count} voxels to: {revisionsUrl}");
         StatusMessage = "Submitting edits. Please wait...";
-        UnityWebRequest request = UnityWebRequest.Post(patch == null ? revisionsUrl : patchUrl, JsonUtility.ToJson(body), "application/json");
+        UnityWebRequest request = UnityWebRequest.Post(revisionsUrl, JsonUtility.ToJson(body), "application/json");
         activeRequest = request;
         request.timeout = requestTimeoutSeconds;
         float sentAt = Time.realtimeSinceStartup;
@@ -494,16 +477,9 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
         currentGridSize = r.grid_size > 0 ? r.grid_size : 64;
         revisionsUrl = r.revisions_url;
-        patchUrl = r.patch_url;
-        HasPendingHole = r.patch_pending;
-        SupportsVolumes = r.volume_patches;
-        SupportsContourDesign = r.contour_design;
-        DesignUrl = r.design_url;
-        HoleContour = r.patch_contour;
-        HoleBounds = r.patch_bounds;
-        HoleDirection = r.patch_direction;
-        HoleCenter = new Vector2Int(r.patch_x,r.patch_z);
         generationUrl = r.generation_url;
+        if (string.IsNullOrEmpty(revisionsUrl) && !string.IsNullOrEmpty(generationUrl))
+            revisionsUrl = generationUrl.TrimEnd('/') + "/revisions";
         currentRevision = r.revision;
         alignModelToVoxels = r.model_space == "trellis_unit_cube";
         modelLoadFailed = false;
@@ -602,6 +578,7 @@ public class ModelGenerationServerTest_Voxel : MonoBehaviour
 
         GltfImport gltf = new GltfImport();
 
+        Debug.Log("[ModelGenerationServerTest] Loading GLB: " + modelUrl);
         var loadTask = gltf.Load(modelUrl);
         while (!loadTask.IsCompleted)
         {

@@ -15,6 +15,9 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     public static QuestVoxelEditor Active { get; private set; }
     public static readonly Color SelectedColor = new(1f, 0.35f, 0.9f);
     public const float AddTipDistance = 0.05f;
+    // Selection is magnetic: the aim ray may pass this many voxel widths away from a cube and still pick it.
+    public const float SelectionSnapVoxels = 1.4f;
+    private const int MaxUndoStrokes = 32;
     private const string DefaultType = "occupied";
     private const string DefaultColor = "#C8C8C8";
     private ModelGenerationServerTest_Voxel owner;
@@ -27,8 +30,12 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     private readonly HashSet<GeneratedVoxel> stroke = new();
     private readonly RaycastHit[] hits = new RaycastHit[256];
     private readonly List<(Transform hand, Renderer cube, Material material)> previews = new();
+    private readonly List<GeneratedVoxel> strokeSelection = new();
+    private readonly List<List<GeneratedVoxel>> undoStrokes = new();
+    private readonly List<Vector3Int> lastErasedCells = new();
     private Transform busyHand;
     private bool adding;
+    private bool selecting;
     private bool limitReached;
     private QuestVoxelEditMode dragMode;
     private Vector3 handOffset;
@@ -37,14 +44,32 @@ public sealed class QuestVoxelEditor : MonoBehaviour
     private bool hasAirCell;
     private Vector3Int lastAirCell;
     public int SelectionCount => selection.Count;
-    public int DisplayVersion { get; private set; }
+    public int UndoCount => undoStrokes.Count;
+    public IReadOnlyCollection<Vector3Int> LastErasedCells => lastErasedCells;
     public bool IsBusy => busyHand != null;
+
+    /// <summary>Cells of the current selection, in Unity grid coordinates.</summary>
+    public IReadOnlyCollection<Vector3Int> SelectedCells
+    {
+        get
+        {
+            var result = new List<Vector3Int>(selection.Count);
+            foreach (GeneratedVoxel voxel in selection)
+            {
+                if (voxel != null && voxel.gameObject.activeInHierarchy) result.Add(voxel.Cell);
+            }
+            return result;
+        }
+    }
 
     public void Initialize(ModelGenerationServerTest_Voxel generator)
     {
         owner = generator;
         cells.Clear();
         selection.Clear();
+        strokeSelection.Clear();
+        undoStrokes.Clear();
+        selecting = false;
         foreach (GeneratedVoxel voxel in GetComponentsInChildren<GeneratedVoxel>()) Occupy(voxel);
         Active = this;
     }
@@ -63,88 +88,156 @@ public sealed class QuestVoxelEditor : MonoBehaviour
 
     public void Select(GeneratedVoxel voxel)
     {
-        if (Owns(voxel) && selection.Add(voxel))
+        if (!Owns(voxel) || !selection.Add(voxel)) return;
+        voxel.SetSelected(true);
+        if (selecting) strokeSelection.Add(voxel);
+    }
+
+    public void Deselect(GeneratedVoxel voxel)
+    {
+        if (voxel == null || !selection.Remove(voxel)) return;
+        voxel.SetSelected(false);
+    }
+
+    public bool EraseVoxel(GeneratedVoxel voxel)
+    {
+        if (!Owns(voxel)) return false;
+        lastErasedCells.Clear();
+        lastErasedCells.Add(voxel.Cell);
+        Remove(voxel);
+        return true;
+    }
+
+    public int EraseSelected()
+    {
+        if (selection.Count == 0) return 0;
+        lastErasedCells.Clear();
+        var copy = new List<GeneratedVoxel>(selection);
+        foreach (GeneratedVoxel voxel in copy)
         {
-            voxel.SetSelected(true);
-            DisplayVersion++;
+            if (voxel == null || !Owns(voxel)) continue;
+            lastErasedCells.Add(voxel.Cell);
+            Remove(voxel);
         }
+        return lastErasedCells.Count;
+    }
+
+    /// <summary>Click behavior: selected voxel becomes unselected, unselected becomes selected.</summary>
+    public void ToggleSelection(GeneratedVoxel voxel)
+    {
+        if (!Owns(voxel)) return;
+        if (selection.Contains(voxel)) Deselect(voxel);
+        else Select(voxel);
+    }
+
+    /// <summary>
+    /// Adds or removes every owned voxel whose center is inside a world-space sphere.
+    /// Returns the number of voxels whose selection state changed.
+    /// </summary>
+    public int BrushSelect(Vector3 worldCenter, float radius, bool additive)
+    {
+        if (owner == null || cells.Count == 0 || radius <= 0f) return 0;
+
+        Vector3 localCenter = transform.InverseTransformPoint(worldCenter);
+        float sqrRadius = radius * radius;
+        int changed = 0;
+        foreach (KeyValuePair<Vector3Int, List<GeneratedVoxel>> pair in cells)
+        {
+            Vector3 cellCenter = GeneratedVoxel.GridToLocal(pair.Key, owner.GridSize, owner.VoxelSize);
+            if ((cellCenter - localCenter).sqrMagnitude > sqrRadius) continue;
+            foreach (GeneratedVoxel voxel in pair.Value)
+            {
+                if (voxel == null || !voxel.gameObject.activeInHierarchy) continue;
+                bool selected = selection.Contains(voxel);
+                if (additive == selected) continue;
+                if (additive) Select(voxel);
+                else Deselect(voxel);
+                changed++;
+            }
+        }
+        return changed;
+    }
+
+    // One Grip press is one undoable selection stroke; moving the hand during the press adds to it.
+    public void BeginSelectionStroke()
+    {
+        selecting = true;
+        strokeSelection.Clear();
+    }
+
+    public void EndSelectionStroke()
+    {
+        if (!selecting) return;
+        selecting = false;
+        if (strokeSelection.Count == 0) return;
+        undoStrokes.Add(new List<GeneratedVoxel>(strokeSelection));
+        if (undoStrokes.Count > MaxUndoStrokes) undoStrokes.RemoveAt(0);
+        strokeSelection.Clear();
+    }
+
+    // Removes the voxels added by the most recent Grip stroke; voxels selected earlier stay selected.
+    public bool UndoSelection()
+    {
+        if (IsBusy || undoStrokes.Count == 0) return false;
+        List<GeneratedVoxel> last = undoStrokes[undoStrokes.Count - 1];
+        undoStrokes.RemoveAt(undoStrokes.Count - 1);
+        foreach (GeneratedVoxel voxel in last)
+        {
+            if (voxel == null || !Owns(voxel)) continue;
+            if (selection.Remove(voxel)) voxel.SetSelected(false);
+        }
+        return true;
+    }
+
+    // Nearest owned voxel to the aim ray, so a 1.5 cm cube can be picked without pixel-perfect aiming.
+    // The front-most voxel wins, so a magnetic pick never reaches through the surface; distance to the ray breaks ties.
+    public GeneratedVoxel FindRayVoxel(Vector3 origin, Vector3 direction, float maxDistance)
+    {
+        if (owner == null) return null;
+        if (Physics.Raycast(origin, direction, out RaycastHit blocker, maxDistance,
+                Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide) &&
+            blocker.collider.GetComponentInParent<QuestRayButton>() != null) return null;
+        float radius = Mathf.Max(owner.VoxelSize * SelectionSnapVoxels, 0.012f);
+        int count = Physics.SphereCastNonAlloc(origin, radius, direction, hits, maxDistance,
+            Physics.DefaultRaycastLayers, QueryTriggerInteraction.Collide);
+        GeneratedVoxel nearest = null;
+        float nearestOffset = float.PositiveInfinity;
+        float nearestDistance = float.PositiveInfinity;
+        for (int i = 0; i < count; i++)
+        {
+            var voxel = hits[i].collider.GetComponentInParent<GeneratedVoxel>();
+            if (!Owns(voxel)) continue;
+            float offset = Vector3.Cross(direction, voxel.transform.position - origin).magnitude;
+            if (offset > radius) continue;
+            if (hits[i].distance < nearestDistance - 0.0005f ||
+                (hits[i].distance <= nearestDistance + 0.0005f && offset < nearestOffset))
+            {
+                nearest = voxel;
+                nearestOffset = offset;
+                nearestDistance = hits[i].distance;
+            }
+        }
+        return nearest;
     }
 
     public void ClearSelection()
     {
-        if (selection.Count == 0) return;
         foreach (GeneratedVoxel voxel in selection) if (voxel != null) voxel.SetSelected(false);
         selection.Clear();
-        DisplayVersion++;
+        strokeSelection.Clear();
+        undoStrokes.Clear();
     }
 
-    public void SelectRoofPatch(int x, int z)
+    // Scene-view selection marker: vertex colours are subtle on a 20k-voxel model,
+    // so draw a magenta wire sphere around every selected cell while editing.
+    private void OnDrawGizmos()
     {
-        if (IsBusy || owner.IsRunning) return;
-        ClearSelection();
-        int Top(int cx, int cz)
+        if (owner == null || selection.Count == 0) return;
+        Gizmos.color = SelectedColor;
+        float radius = Mathf.Max(owner.VoxelSize * 0.55f, 0.004f);
+        foreach (GeneratedVoxel voxel in selection)
         {
-            for (int y = owner.GridSize - 1; y >= 0; y--)
-                if (IsOccupied(new Vector3Int(cx, y, cz))) return y;
-            return -1;
-        }
-        if (Top(x, z) < 0) return;
-        for (int cx = Mathf.Max(0, x - 2); cx <= Mathf.Min(owner.GridSize - 1, x + 2); cx++)
-        for (int cz = Mathf.Max(0, z - 2); cz <= Mathf.Min(owner.GridSize - 1, z + 2); cz++)
-        {
-            int top = Top(cx, cz);
-            for (int y = top; y >= Mathf.Max(0, top - 2); y--)
-                if (cells.TryGetValue(new Vector3Int(cx, y, cz), out var here))
-                    foreach (var voxel in here) Select(voxel);
-        }
-    }
-
-    public bool RaiseSelection()
-    {
-        if (IsBusy || owner.IsRunning || selection.Count == 0) return false;
-        foreach (var voxel in selection)
-        {
-            if (!Owns(voxel)) return false;
-            var target = voxel.Cell + Vector3Int.up;
-            if (IsOutside(target) || (IsOccupied(target) && cells[target].Exists(v => !selection.Contains(v))))
-            {
-                owner.ReportStatus("Cannot raise this selection: a target cell is blocked or outside the grid.");
-                return false;
-            }
-        }
-        foreach (var voxel in selection) Vacate(voxel);
-        foreach (var voxel in selection)
-        {
-            owner.MoveVoxelToCell(voxel, voxel.Cell + Vector3Int.up);
-            Occupy(voxel);
-        }
-        owner.ReportStatus($"Raised {selection.Count} voxels by one cell. Submit Edits to regenerate.");
-        return true;
-    }
-
-    public void SelectBox(Vector3Int low, Vector3Int high)
-    {
-        if (IsBusy || owner.IsRunning) return;
-        ClearSelection();
-        foreach (var item in cells)
-        {
-            var p = item.Key;
-            if (p.x < low.x || p.x > high.x || p.y < low.y || p.y > high.y || p.z < low.z || p.z > high.z) continue;
-            foreach (var voxel in item.Value) Select(voxel);
-        }
-    }
-
-    public void SelectDepthColumns(int u,int v,int axis,int size,int[] lows,int[] highs)
-    {
-        if (IsBusy || owner.IsRunning) return;
-        ClearSelection();
-        foreach (var pair in cells)
-        {
-            var p=pair.Key;
-            if (IsOutside(p)) continue;
-            int index=p[v]*size+p[u];
-            if (p[axis]<lows[index] || p[axis]>highs[index]) continue;
-            foreach (var voxel in pair.Value) Select(voxel);
+            if (voxel != null) Gizmos.DrawWireSphere(voxel.transform.position, radius);
         }
     }
 
@@ -360,14 +453,12 @@ public sealed class QuestVoxelEditor : MonoBehaviour
 
     private void Occupy(GeneratedVoxel voxel)
     {
-        DisplayVersion++;
         if (!cells.TryGetValue(voxel.Cell, out List<GeneratedVoxel> here)) cells[voxel.Cell] = here = new List<GeneratedVoxel>(1);
         here.Add(voxel);
     }
 
     private void Vacate(GeneratedVoxel voxel)
     {
-        DisplayVersion++;
         if (cells.TryGetValue(voxel.Cell, out List<GeneratedVoxel> here) && here.Remove(voxel) && here.Count == 0) cells.Remove(voxel.Cell);
     }
 
